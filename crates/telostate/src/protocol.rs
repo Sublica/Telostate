@@ -44,49 +44,335 @@ pub struct ErrorBody {
 
 #[derive(Deserialize)]
 struct TelosIdArgs {
+    #[serde(alias = "telosId", alias = "id")]
     telos_id: String,
 }
 
 #[derive(Deserialize)]
 struct DialogueIdArgs {
+    #[serde(alias = "dialogueId", alias = "id")]
     dialogue_id: String,
 }
 
 #[derive(Deserialize)]
 struct EntryIdArgs {
+    #[serde(alias = "entryId", alias = "id")]
     entry_id: String,
 }
 
 #[derive(Deserialize)]
 struct SubmissionIdArgs {
+    #[serde(alias = "submissionId", alias = "id")]
     submission_id: String,
 }
 
 #[derive(Deserialize)]
 struct TaskIdArgs {
+    #[serde(alias = "taskId", alias = "id")]
     task_id: String,
 }
 
 #[derive(Default, Deserialize)]
 struct RecoverTasksArgs {
-    #[serde(default)]
+    #[serde(default, alias = "nowMs")]
     now_ms: Option<i64>,
 }
 
 #[derive(Deserialize)]
 struct DocumentKeyArgs {
-    #[serde(default)]
+    #[serde(default, alias = "dialogueId")]
     dialogue_id: String,
+    #[serde(alias = "docId")]
     doc_id: String,
 }
 
 #[derive(Deserialize)]
 struct ListDocumentDeltasArgs {
-    #[serde(default)]
+    #[serde(default, alias = "dialogueId")]
     dialogue_id: String,
+    #[serde(alias = "docId")]
     doc_id: String,
-    #[serde(default)]
+    #[serde(default, alias = "sinceRevision")]
     since_revision: u64,
+}
+
+#[derive(Deserialize)]
+struct MergeDocumentArgs {
+    #[serde(default, alias = "dialogueId")]
+    dialogue_id: String,
+    #[serde(alias = "docId")]
+    doc_id: String,
+    patch: Value,
+    #[serde(default, alias = "expectedRevision")]
+    expected_revision: Option<u64>,
+    #[serde(default, alias = "docKind")]
+    doc_kind: Option<String>,
+    #[serde(default, alias = "updatedAtMs")]
+    updated_at_ms: Option<i64>,
+}
+
+#[derive(Deserialize)]
+struct MessageArgs {
+    #[serde(alias = "dialogueId")]
+    dialogue_id: String,
+    text: String,
+    #[serde(default, alias = "entryId")]
+    entry_id: Option<String>,
+    #[serde(default, alias = "actorId")]
+    actor_id: Option<String>,
+    #[serde(default)]
+    index: Option<bool>,
+}
+
+struct OpSpec {
+    op: &'static str,
+    fields: &'static [(&'static str, &'static [&'static str])],
+    required: &'static [&'static str],
+    example: &'static str,
+}
+
+const OP_SPECS: &[OpSpec] = &[
+    OpSpec {
+        op: "describe",
+        fields: &[("op", &[])],
+        required: &[],
+        example: r#"{"op":"describe"}"#,
+    },
+    OpSpec {
+        op: "create_triad",
+        fields: &[
+            ("telos_id", &["telosId", "id"]),
+            ("origin_summary", &["originSummary", "origin"]),
+            ("baseline_ref", &["baselineRef"]),
+            ("invariants", &[]),
+            ("objective", &[]),
+            ("conditions", &[]),
+            ("initial_focus", &["initialFocus", "focus"]),
+            ("max_working_slots", &["maxWorkingSlots", "maxSlots"]),
+        ],
+        required: &["origin_summary", "objective", "conditions"],
+        example: r#"{"op":"create_triad","origin":"Initial state","objective":"Fix build","conditions":["Build succeeds"]}"#,
+    },
+    OpSpec {
+        op: "get_triad",
+        fields: &[("telos_id", &["telosId", "id"])],
+        required: &["telos_id"],
+        example: r#"{"op":"get_triad","telos_id":"g1"}"#,
+    },
+    OpSpec {
+        op: "patch_working",
+        fields: &[
+            ("telos_id", &["telosId", "id"]),
+            ("focus", &[]),
+            ("set_blocker", &["setBlocker", "blocker"]),
+            ("clear_blocker", &["clearBlocker"]),
+            ("put_slots", &["putSlots"]),
+            ("drop_slots", &["dropSlots"]),
+        ],
+        required: &["telos_id"],
+        example: r#"{"op":"patch_working","telos_id":"g1","clear_blocker":true}"#,
+    },
+    OpSpec {
+        op: "record_evidence",
+        fields: &[
+            ("telos_id", &["telosId", "id"]),
+            ("condition_id", &["conditionId", "condition"]),
+            ("evidence_ref", &["evidenceRef", "ref"]),
+            ("evidence_digest", &["evidenceDigest", "digest"]),
+        ],
+        required: &["telos_id", "condition_id", "evidence_ref"],
+        example: r#"{"op":"record_evidence","telos_id":"g1","condition_id":"c1","evidence_ref":"build.log"}"#,
+    },
+    OpSpec {
+        op: "try_close",
+        fields: &[
+            ("telos_id", &["telosId", "id"]),
+            ("baseline_regressed", &["baselineRegressed"]),
+        ],
+        required: &["telos_id"],
+        example: r#"{"op":"try_close","telos_id":"g1","baseline_regressed":false}"#,
+    },
+    OpSpec {
+        op: "rewind_to_origin",
+        fields: &[
+            ("telos_id", &["telosId", "id"]),
+            ("reason", &[]),
+            ("clear_condition_evidence", &["clearConditionEvidence"]),
+        ],
+        required: &["telos_id", "reason"],
+        example: r#"{"op":"rewind_to_origin","telos_id":"g1","reason":"reset working cache"}"#,
+    },
+    OpSpec {
+        op: "advance_epoch",
+        fields: &[
+            ("telos_id", &["telosId", "id"]),
+            ("new_origin_summary", &["newOriginSummary", "origin"]),
+            ("new_baseline_ref", &["newBaselineRef", "baselineRef"]),
+            ("new_invariants", &["newInvariants"]),
+            ("updated_objective", &["updatedObjective", "objective"]),
+            ("replace_conditions", &["replaceConditions", "conditions"]),
+            ("carry_slot_keys", &["carrySlotKeys"]),
+        ],
+        required: &["telos_id", "new_origin_summary"],
+        example: r#"{"op":"advance_epoch","telos_id":"g1","new_origin_summary":"Milestone 1 complete"}"#,
+    },
+    OpSpec {
+        op: "export_anchor",
+        fields: &[("telos_id", &["telosId", "id"])],
+        required: &["telos_id"],
+        example: r#"{"op":"export_anchor","telos_id":"g1"}"#,
+    },
+    OpSpec {
+        op: "list_archives",
+        fields: &[("telos_id", &["telosId", "id"])],
+        required: &["telos_id"],
+        example: r#"{"op":"list_archives","telos_id":"g1"}"#,
+    },
+    OpSpec {
+        op: "create_dialogue",
+        fields: &[
+            ("dialogue_id", &["dialogueId", "id"]),
+            ("title", &[]),
+            ("status", &[]),
+            ("telos_id", &["telosId"]),
+            ("meta", &[]),
+            ("created_at_ms", &["createdAtMs"]),
+        ],
+        required: &[],
+        example: r#"{"op":"create_dialogue","title":"Investigation"}"#,
+    },
+    OpSpec {
+        op: "patch_dialogue",
+        fields: &[
+            ("dialogue_id", &["dialogueId", "id"]),
+            ("title", &[]),
+            ("status", &[]),
+            ("active_leaf_id", &["activeLeafId"]),
+            ("telos_id", &["telosId"]),
+            ("meta_merge", &["metaMerge"]),
+            ("meta_replace", &["metaReplace"]),
+            ("expected_revision", &["expectedRevision"]),
+            ("updated_at_ms", &["updatedAtMs"]),
+        ],
+        required: &["dialogue_id"],
+        example: r#"{"op":"patch_dialogue","dialogue_id":"d1","title":"Updated","expected_revision":1}"#,
+    },
+    OpSpec {
+        op: "begin_task",
+        fields: &[
+            ("task_id", &["taskId"]),
+            ("dialogue_id", &["dialogueId"]),
+            ("parent_task_id", &["parentTaskId"]),
+            ("submission_id", &["submissionId"]),
+            ("kind", &[]),
+            ("actor_id", &["actorId"]),
+            ("initial_phase", &["initialPhase"]),
+            ("replay_policy", &["replayPolicy"]),
+            ("max_attempts", &["maxAttempts"]),
+            ("external_session_id", &["externalSessionId"]),
+            ("workspace_commit", &["workspaceCommit"]),
+            ("watchdog_deadline_ms", &["watchdogDeadlineMs"]),
+            ("intent", &[]),
+            ("created_at_ms", &["createdAtMs"]),
+        ],
+        required: &["dialogue_id", "kind"],
+        example: r#"{"op":"begin_task","dialogue_id":"d1","kind":"publish","replay_policy":"non_replayable"}"#,
+    },
+    OpSpec {
+        op: "put_document",
+        fields: &[
+            ("dialogue_id", &["dialogueId"]),
+            ("doc_id", &["docId"]),
+            ("doc_kind", &["docKind"]),
+            ("snapshot", &[]),
+            ("delta", &[]),
+            ("expected_revision", &["expectedRevision"]),
+            ("updated_at_ms", &["updatedAtMs"]),
+        ],
+        required: &["doc_id", "doc_kind", "snapshot"],
+        example: r#"{"op":"put_document","doc_id":"plan","doc_kind":"state","snapshot":{"done":false}}"#,
+    },
+    OpSpec {
+        op: "merge_document",
+        fields: &[
+            ("dialogue_id", &["dialogueId"]),
+            ("doc_id", &["docId"]),
+            ("patch", &[]),
+            ("expected_revision", &["expectedRevision"]),
+            ("doc_kind", &["docKind"]),
+            ("updated_at_ms", &["updatedAtMs"]),
+        ],
+        required: &["doc_id", "patch"],
+        example: r#"{"op":"merge_document","doc_id":"plan","patch":{"done":true},"expected_revision":1}"#,
+    },
+    OpSpec {
+        op: "message",
+        fields: &[
+            ("dialogue_id", &["dialogueId"]),
+            ("text", &[]),
+            ("entry_id", &["entryId"]),
+            ("actor_id", &["actorId"]),
+            ("index", &[]),
+        ],
+        required: &["dialogue_id", "text"],
+        example: r#"{"op":"message","dialogue_id":"d1","text":"Build succeeded"}"#,
+    },
+];
+
+fn normalize_payload(op: &str, payload: Value, strict_unknown: bool) -> crate::Result<Value> {
+    let Some(spec) = OP_SPECS.iter().find(|s| s.op == op) else {
+        return Ok(payload);
+    };
+    let Value::Object(map) = payload else {
+        return Ok(payload);
+    };
+    let mut out = serde_json::Map::with_capacity(map.len());
+    for (k, v) in map {
+        let mut matched: Option<&'static str> = None;
+        for &(canonical, aliases) in spec.fields {
+            if k == canonical || aliases.contains(&k.as_str()) {
+                matched = Some(canonical);
+                break;
+            }
+        }
+        match matched {
+            Some(canonical) => {
+                if out.contains_key(canonical) {
+                    return Err(TelostateError::InvalidArgument(format!(
+                        "conflicting alias for '{canonical}' (via '{k}') in op '{op}'"
+                    )));
+                }
+                out.insert(canonical.to_owned(), v);
+            }
+            None if strict_unknown => {
+                let valid: Vec<&str> = spec.fields.iter().map(|(c, _)| *c).collect();
+                let suggestion = nearest_field(&k, spec.fields);
+                let hint = match suggestion {
+                    Some(s) => format!("; did you mean '{s}'?"),
+                    None => String::new(),
+                };
+                return Err(TelostateError::InvalidArgument(format!(
+                    "unknown field '{k}' for op '{op}'{hint} (valid: {})",
+                    valid.join(", ")
+                )));
+            }
+            None => {
+                out.insert(k, v);
+            }
+        }
+    }
+    Ok(Value::Object(out))
+}
+
+fn nearest_field(
+    needle: &str,
+    fields: &[(&'static str, &'static [&'static str])],
+) -> Option<&'static str> {
+    let n = needle.to_ascii_lowercase().replace('_', "");
+    fields.iter().map(|(c, _)| *c).find(|c| {
+        let norm = c.to_ascii_lowercase().replace('_', "");
+        norm == n || norm.contains(&n) || n.contains(&norm)
+    })
 }
 
 pub fn handle_line(cust: &mut Custodian, line: &str) -> ResponseEnvelope {
@@ -102,7 +388,7 @@ pub fn handle_line(cust: &mut Custodian, line: &str) -> ResponseEnvelope {
             format!("expected {PROTOCOL}, got {}", req.protocol),
         );
     }
-    match dispatch_op(cust, &req.op, req.payload) {
+    match dispatch_op_mode(cust, &req.op, req.payload, false) {
         Ok(val) => ResponseEnvelope {
             protocol: PROTOCOL,
             id: req.id,
@@ -117,13 +403,100 @@ pub fn handle_line(cust: &mut Custodian, line: &str) -> ResponseEnvelope {
     }
 }
 
-fn dispatch_op(cust: &mut Custodian, op: &str, payload: Value) -> crate::Result<Value> {
+/// Handle a compact NDJSON request line where `protocol` and `id` may be omitted
+/// and top-level operation fields may sit directly alongside `op`.
+/// Rejects unknown top-level request keys and colliding aliases on known ops.
+pub fn handle_compact_line(
+    cust: &mut Custodian,
+    line: &str,
+    next_id: &mut u64,
+) -> ResponseEnvelope {
+    let value: Value = match serde_json::from_str(line) {
+        Ok(v) => v,
+        Err(e) => return err_env(0, "invalid_request", e.to_string()),
+    };
+    let Some(mut obj) = value.as_object().cloned() else {
+        return err_env(0, "invalid_request", "request must be a JSON object".into());
+    };
+    if let Some(proto) = obj.remove("protocol")
+        && proto.as_str() != Some(PROTOCOL)
+    {
+        let id = obj.get("id").and_then(Value::as_u64).unwrap_or(0);
+        return err_env(
+            id,
+            "protocol_mismatch",
+            format!("expected {PROTOCOL}, got {proto}"),
+        );
+    }
+    let Some(op) = obj.remove("op").and_then(|v| v.as_str().map(str::to_owned)) else {
+        return err_env(0, "invalid_request", "missing string field 'op'".into());
+    };
+    let id = if let Some(explicit) = obj.remove("id").and_then(|v| v.as_u64()) {
+        explicit
+    } else {
+        *next_id += 1;
+        *next_id
+    };
+    let payload = if obj.len() == 1 && obj.contains_key("payload") {
+        obj.remove("payload").unwrap_or(Value::Null)
+    } else {
+        Value::Object(obj)
+    };
+    match dispatch_op_mode(cust, &op, payload, true) {
+        Ok(val) => ResponseEnvelope {
+            protocol: PROTOCOL,
+            id,
+            ok: true,
+            result: Some(val),
+            error: None,
+        },
+        Err(err) => {
+            let (code, reason) = map_err(&err);
+            err_env(id, code, reason)
+        }
+    }
+}
+
+pub fn dispatch_compact_op(cust: &mut Custodian, op: &str, payload: Value) -> crate::Result<Value> {
+    dispatch_op_mode(cust, op, payload, true)
+}
+
+fn dispatch_op_mode(
+    cust: &mut Custodian,
+    op: &str,
+    payload: Value,
+    strict_unknown: bool,
+) -> crate::Result<Value> {
+    let payload = normalize_payload(op, payload, strict_unknown)?;
     match op {
-        "describe" => Ok(json!({
-            "protocol": PROTOCOL,
-            "engine": "telostate",
-            "version": env!("CARGO_PKG_VERSION"),
-        })),
+        "describe" => {
+            let target = payload.get("op").and_then(Value::as_str);
+            if let Some(name) = target {
+                let spec = OP_SPECS.iter().find(|s| s.op == name).ok_or_else(|| {
+                    TelostateError::InvalidArgument(format!("unsupported_operation: {name}"))
+                })?;
+                let fields: Vec<Value> = spec
+                    .fields
+                    .iter()
+                    .map(|(f, aliases)| json!({"name": f, "aliases": aliases, "required": spec.required.contains(f)}))
+                    .collect();
+                return Ok(json!({
+                    "protocol": PROTOCOL,
+                    "engine": "telostate",
+                    "version": env!("CARGO_PKG_VERSION"),
+                    "op": spec.op,
+                    "fields": fields,
+                    "example": spec.example,
+                }));
+            }
+            let ops: Vec<&str> = OP_SPECS.iter().map(|s| s.op).collect();
+            Ok(json!({
+                "protocol": PROTOCOL,
+                "engine": "telostate",
+                "version": env!("CARGO_PKG_VERSION"),
+                "compact_ops": ops,
+            }))
+        }
         // Triad operations
         "create_triad" => {
             let req: CreateTriadRequest = serde_json::from_value(payload)?;
@@ -169,6 +542,33 @@ fn dispatch_op(cust: &mut Custodian, op: &str, payload: Value) -> crate::Result<
             Ok(serde_json::to_value(cust.create_dialogue(req)?)?)
         }
         "upsert_dialogue" => {
+            if let Some(obj) = payload.as_object()
+                && !obj.contains_key("title")
+                && let Some(id) = obj
+                    .get("dialogue_id")
+                    .or_else(|| obj.get("dialogueId"))
+                    .and_then(Value::as_str)
+                && cust.get_dialogue(id).is_ok()
+            {
+                let patch = PatchDialogueRequest {
+                    dialogue_id: id.to_owned(),
+                    status: obj
+                        .get("status")
+                        .and_then(|v| serde_json::from_value(v.clone()).ok()),
+                    telos_id: obj
+                        .get("telos_id")
+                        .or_else(|| obj.get("telosId"))
+                        .map(|v| serde_json::from_value(v.clone()))
+                        .transpose()?,
+                    meta_merge: obj.get("meta").cloned(),
+                    updated_at_ms: obj
+                        .get("created_at_ms")
+                        .or_else(|| obj.get("createdAtMs"))
+                        .and_then(Value::as_i64),
+                    ..Default::default()
+                };
+                return Ok(serde_json::to_value(cust.patch_dialogue(patch)?)?);
+            }
             let req: CreateDialogueRequest = serde_json::from_value(payload)?;
             Ok(serde_json::to_value(cust.upsert_dialogue(req)?)?)
         }
@@ -194,6 +594,24 @@ fn dispatch_op(cust: &mut Custodian, op: &str, payload: Value) -> crate::Result<
         }
         "append_entry" => {
             let req: AppendEntryRequest = serde_json::from_value(payload)?;
+            Ok(serde_json::to_value(cust.append_entry(req)?)?)
+        }
+        "message" => {
+            let args: MessageArgs = serde_json::from_value(payload)?;
+            let search_text = if args.index.unwrap_or(true) {
+                args.text.clone()
+            } else {
+                String::new()
+            };
+            let req = AppendEntryRequest {
+                dialogue_id: args.dialogue_id,
+                entry_id: args.entry_id,
+                kind: "message".into(),
+                actor_id: args.actor_id,
+                search_text,
+                payload: json!({ "text": args.text }),
+                ..Default::default()
+            };
             Ok(serde_json::to_value(cust.append_entry(req)?)?)
         }
         "update_entry" => {
@@ -299,6 +717,17 @@ fn dispatch_op(cust: &mut Custodian, op: &str, payload: Value) -> crate::Result<
         "put_document" => {
             let req: PutDocumentRequest = serde_json::from_value(payload)?;
             Ok(serde_json::to_value(cust.put_document(req)?)?)
+        }
+        "merge_document" => {
+            let args: MergeDocumentArgs = serde_json::from_value(payload)?;
+            Ok(serde_json::to_value(cust.store.merge_document(
+                &args.dialogue_id,
+                &args.doc_id,
+                args.patch,
+                args.expected_revision,
+                args.doc_kind,
+                args.updated_at_ms,
+            )?)?)
         }
         "get_document" => {
             let args: DocumentKeyArgs = serde_json::from_value(payload)?;

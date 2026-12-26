@@ -226,4 +226,79 @@ func TestDialogueLifecycleOverStdio(t *testing.T) {
 	if err != nil || rebuild.DialoguesRebuilt < 2 {
 		t.Fatalf("RebuildIndex unexpected: rebuild=%+v err=%v", rebuild, err)
 	}
+
+	// Verify extended wrappers and triad parity (T-01, T-11, T-13)
+	if _, err := client.Describe(ctx); err != nil {
+		t.Fatalf("Describe failed: %v", err)
+	}
+	if _, err := client.CreateTriad(ctx, telostate.CreateTriadRequest{
+		TelosID:       "go-triad-2",
+		OriginSummary: "base",
+		Invariants:    []string{"inv1"},
+		Objective:     "parity",
+		Conditions:    []telostate.ConditionInput{{ConditionID: "c1", Description: "ok"}},
+	}); err != nil {
+		t.Fatalf("CreateTriad(go-triad-2) failed: %v", err)
+	}
+	blocker := "paused"
+	blockerPtr := &blocker
+	if _, err := client.PatchWorking(ctx, telostate.PatchWorkingRequest{
+		TelosID:    "go-triad-2",
+		SetBlocker: &blockerPtr,
+	}); err != nil {
+		t.Fatalf("PatchWorking set blocker failed: %v", err)
+	}
+	unblocked, err := client.PatchWorking(ctx, telostate.PatchWorkingRequest{
+		TelosID:      "go-triad-2",
+		ClearBlocker: true,
+	})
+	if err != nil || unblocked.Status != "active" || unblocked.Working.Blocker != "" {
+		t.Fatalf("ClearBlocker failed: rec=%+v err=%v", unblocked, err)
+	}
+	fetched, err := client.GetTriad(ctx, "go-triad-2")
+	if err != nil || fetched.Telos.Objective != "parity" || len(fetched.Telos.Conditions) != 1 {
+		t.Fatalf("GetTriad missing telos: rec=%+v err=%v", fetched, err)
+	}
+	ep2, err := client.AdvanceEpochBuilt(ctx, telostate.NewAdvanceEpoch("go-triad-2", "epoch2").ClearInvariants())
+	if err != nil || ep2.Origin.Epoch != 2 || len(ep2.Origin.Invariants) != 0 {
+		t.Fatalf("ClearInvariants failed: rec=%+v err=%v", ep2, err)
+	}
+	archives, err := client.ListArchives(ctx, "go-triad-2")
+	if err != nil || len(archives) != 1 {
+		t.Fatalf("ListArchives unexpected: archives=%+v err=%v", archives, err)
+	}
+	if _, err := client.GetEntry(ctx, "ge-1"); err != nil {
+		t.Fatalf("GetEntry failed: %v", err)
+	}
+	if _, err := client.GetSubmission(ctx, sub1.SubmissionID); err != nil {
+		t.Fatalf("GetSubmission failed: %v", err)
+	}
+	if subs, err := client.ListSubmissions(ctx, telostate.ListSubmissionsRequest{DialogueID: "go-dlg-1"}); err != nil || len(subs) != 1 {
+		t.Fatalf("ListSubmissions unexpected: subs=%+v err=%v", subs, err)
+	}
+	if _, err := client.GetTask(ctx, "go-task-1"); err != nil {
+		t.Fatalf("GetTask failed: %v", err)
+	}
+	if _, err := client.UpsertDialogue(ctx, telostate.CreateDialogueRequest{
+		DialogueID: "go-dlg-upsert",
+		Title:      "Upserted",
+	}); err != nil {
+		t.Fatalf("UpsertDialogue failed: %v", err)
+	}
+	deletedDlg, err := client.DeleteDialogue(ctx, "go-dlg-upsert")
+	if err != nil || !deletedDlg {
+		t.Fatalf("DeleteDialogue failed: deleted=%v err=%v", deletedDlg, err)
+	}
+	merged, err := client.MergeDocument(ctx, telostate.MergeDocumentRequest{
+		DialogueID: "go-dlg-1",
+		DocID:      "state",
+		Patch:      map[string]any{"extra": true},
+	})
+	if err != nil || merged.Revision != 2 {
+		t.Fatalf("MergeDocument unexpected: doc=%+v err=%v", merged, err)
+	}
+	deletedDoc, err := client.DeleteDocument(ctx, "go-dlg-1", "state")
+	if err != nil || !deletedDoc {
+		t.Fatalf("DeleteDocument failed: deleted=%v err=%v", deletedDoc, err)
+	}
 }

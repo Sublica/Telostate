@@ -215,3 +215,294 @@ fn closure_requires_evidence_and_no_origin_regression() {
         .unwrap();
     assert_eq!(closed.status, TriadStatus::Closed);
 }
+
+#[test]
+fn patch_working_clears_blocker_via_null_and_explicit_flag() {
+    let mut cust = test_custodian();
+    cust.create_triad(CreateTriadRequest {
+        telos_id: "t-block".into(),
+        origin_summary: "baseline".into(),
+        baseline_ref: None,
+        invariants: vec![],
+        objective: "unblock cleanly".into(),
+        conditions: vec![ConditionInput {
+            condition_id: "c1".into(),
+            description: "blocker cleared".into(),
+        }],
+        initial_focus: None,
+        max_working_slots: None,
+    })
+    .unwrap();
+
+    // Set blocker
+    let waiting = cust
+        .patch_working(
+            serde_json::from_str(r#"{"telos_id":"t-block","set_blocker":"waiting review"}"#)
+                .unwrap(),
+        )
+        .unwrap();
+    assert_eq!(waiting.status, TriadStatus::Waiting);
+    assert_eq!(waiting.working.blocker.as_deref(), Some("waiting review"));
+
+    // Clear blocker via ordinary JSON null (T-01)
+    let cleared_null = cust
+        .patch_working(
+            serde_json::from_str(r#"{"telos_id":"t-block","set_blocker":null}"#).unwrap(),
+        )
+        .unwrap();
+    assert_eq!(cleared_null.status, TriadStatus::Active);
+    assert!(cleared_null.working.blocker.is_none());
+
+    // Re-set and verify omitted set_blocker stays a no-op
+    cust.patch_working(
+        serde_json::from_str(r#"{"telos_id":"t-block","set_blocker":"waiting again"}"#).unwrap(),
+    )
+    .unwrap();
+    let untouched = cust
+        .patch_working(serde_json::from_str(r#"{"telos_id":"t-block","focus":"keep"}"#).unwrap())
+        .unwrap();
+    assert_eq!(untouched.status, TriadStatus::Waiting);
+    assert_eq!(untouched.working.blocker.as_deref(), Some("waiting again"));
+
+    // Clear blocker via explicit clear_blocker: true
+    let cleared_flag = cust
+        .patch_working(
+            serde_json::from_str(r#"{"telos_id":"t-block","clear_blocker":true}"#).unwrap(),
+        )
+        .unwrap();
+    assert_eq!(cleared_flag.status, TriadStatus::Active);
+    assert!(cleared_flag.working.blocker.is_none());
+
+    // Conflicting clear + non-null set rejected upfront during deserialization
+    let conflict: Result<PatchWorkingRequest, _> =
+        serde_json::from_str(r#"{"telos_id":"t-block","clear_blocker":true,"set_blocker":"oops"}"#);
+    assert!(conflict.is_err());
+
+    // Serialization of None omits set_blocker so replay never clears
+    let empty_patch = PatchWorkingRequest {
+        telos_id: "t-block".into(),
+        ..Default::default()
+    };
+    let wire = serde_json::to_string(&empty_patch).unwrap();
+    assert!(!wire.contains("set_blocker"));
+}
+
+#[test]
+fn string_conditions_auto_id_and_reject_duplicates() {
+    let mut cust = test_custodian();
+    let req: CreateTriadRequest = serde_json::from_str(
+        r#"{
+            "origin": "Tests failing",
+            "objective": "Fix the build",
+            "conditions": ["Build succeeds", {"condition_id": "c1", "description": "Lint clean"}, "Tests pass"]
+        }"#,
+    )
+    .unwrap();
+    let rec = cust.create_triad(req).unwrap();
+    assert!(!rec.telos_id.is_empty());
+    let ids: Vec<&str> = rec
+        .telos
+        .conditions
+        .iter()
+        .map(|c| c.condition_id.as_str())
+        .collect();
+    // Auto-generated IDs skip explicit "c1" so there is no collision
+    assert_eq!(ids, vec!["c2", "c1", "c3"]);
+
+    // Duplicate explicit condition_id rejected upfront (T-03)
+    let dup_req: CreateTriadRequest = serde_json::from_str(
+        r#"{
+            "telos_id": "t-dup-cond",
+            "origin_summary": "x",
+            "objective": "y",
+            "conditions": [
+                {"condition_id": "check", "description": "Build succeeds"},
+                {"condition_id": "check", "description": "Tests pass"}
+            ]
+        }"#,
+    )
+    .unwrap();
+    assert!(matches!(
+        cust.create_triad(dup_req),
+        Err(TelostateError::InvalidArgument(_))
+    ));
+
+    // Duplicate condition_id rejected on advance_epoch replace_conditions too
+    let adv_req: AdvanceEpochRequest = serde_json::from_str(&format!(
+        r#"{{
+            "telos_id": "{}",
+            "new_origin_summary": "next",
+            "replace_conditions": [
+                {{"condition_id": "dup", "description": "a"}},
+                {{"condition_id": "dup", "description": "b"}}
+            ]
+        }}"#,
+        rec.telos_id
+    ))
+    .unwrap();
+    assert!(matches!(
+        cust.advance_epoch(adv_req),
+        Err(TelostateError::InvalidArgument(_))
+    ));
+}
+
+#[test]
+fn compact_protocol_normalizes_safety_aliases_and_rejects_unknown_keys() {
+    use telostate::protocol::handle_compact_line;
+    let mut cust = test_custodian();
+    let mut seq = 0u64;
+
+    // Shorthand create without protocol/id envelope
+    let created = handle_compact_line(
+        &mut cust,
+        r#"{"op":"create_triad","telosId":"g-alias","origin":"init","objective":"ship","conditions":["ok"]}"#,
+        &mut seq,
+    );
+    assert!(created.ok, "unexpected error: {:?}", created.error);
+
+    // Record evidence via camelCase aliases
+    let ev = handle_compact_line(
+        &mut cust,
+        r#"{"op":"record_evidence","telosId":"g-alias","conditionId":"c1","evidenceRef":"log.txt"}"#,
+        &mut seq,
+    );
+    assert!(ev.ok, "unexpected error: {:?}", ev.error);
+
+    // camelCase baselineRegressed must NOT silently drop to false (T-02)
+    let closed = handle_compact_line(
+        &mut cust,
+        r#"{"op":"try_close","telosId":"g-alias","baselineRegressed":true}"#,
+        &mut seq,
+    );
+    assert!(!closed.ok);
+    assert_eq!(closed.error.as_ref().unwrap().code, "baseline_regression");
+
+    // Unknown misspelled key rejected in compact mode
+    let bad = handle_compact_line(
+        &mut cust,
+        r#"{"op":"try_close","telosId":"g-alias","baselineRegresed":true}"#,
+        &mut seq,
+    );
+    assert!(!bad.ok);
+    assert_eq!(bad.error.as_ref().unwrap().code, "invalid_argument");
+
+    // Colliding aliases rejected
+    let collide = handle_compact_line(
+        &mut cust,
+        r#"{"op":"try_close","telos_id":"g-alias","telosId":"g-alias"}"#,
+        &mut seq,
+    );
+    assert!(!collide.ok);
+    assert_eq!(collide.error.as_ref().unwrap().code, "invalid_argument");
+
+    // Dialogue camelCase replayPolicy=non_replayable preserved & expectedRevision enforced
+    let dlg = handle_compact_line(
+        &mut cust,
+        r#"{"op":"create_dialogue","title":"Investigate"}"#,
+        &mut seq,
+    );
+    assert!(dlg.ok, "unexpected error: {:?}", dlg.error);
+    let dlg_id = dlg.result.unwrap()["dialogue_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let task = handle_compact_line(
+        &mut cust,
+        &format!(
+            r#"{{"op":"begin_task","dialogueId":"{dlg_id}","kind":"publish","replayPolicy":"non_replayable"}}"#
+        ),
+        &mut seq,
+    );
+    assert!(task.ok, "unexpected error: {:?}", task.error);
+    assert_eq!(
+        task.result.unwrap()["replay_policy"].as_str(),
+        Some("non_replayable")
+    );
+
+    let rev_fail = handle_compact_line(
+        &mut cust,
+        &format!(
+            r#"{{"op":"patch_dialogue","dialogueId":"{dlg_id}","title":"Nope","expectedRevision":99}}"#
+        ),
+        &mut seq,
+    );
+    assert!(!rev_fail.ok);
+    assert_eq!(rev_fail.error.as_ref().unwrap().code, "revision_conflict");
+
+    // message preset populates both payload.text and search_text
+    let msg = handle_compact_line(
+        &mut cust,
+        &format!(r#"{{"op":"message","dialogueId":"{dlg_id}","text":"Build succeeded"}}"#),
+        &mut seq,
+    );
+    assert!(msg.ok, "unexpected error: {:?}", msg.error);
+    let m = msg.result.unwrap();
+    assert_eq!(m["search_text"].as_str(), Some("Build succeeded"));
+    assert_eq!(m["payload"]["text"].as_str(), Some("Build succeeded"));
+
+    // merge_document preserves existing keys and checks expected_revision
+    let doc1 = handle_compact_line(
+        &mut cust,
+        r#"{"op":"put_document","doc_id":"plan","doc_kind":"state","snapshot":{"a":1,"b":2}}"#,
+        &mut seq,
+    );
+    assert!(doc1.ok, "unexpected error: {:?}", doc1.error);
+    let doc2 = handle_compact_line(
+        &mut cust,
+        r#"{"op":"merge_document","docId":"plan","patch":{"b":3,"c":4},"expectedRevision":1}"#,
+        &mut seq,
+    );
+    assert!(doc2.ok, "unexpected error: {:?}", doc2.error);
+    assert_eq!(
+        doc2.result.unwrap()["snapshot"],
+        serde_json::json!({"a": 1, "b": 3, "c": 4})
+    );
+
+    // upsert_dialogue without title preserves existing title
+    let up = handle_compact_line(
+        &mut cust,
+        &format!(r#"{{"op":"upsert_dialogue","dialogue_id":"{dlg_id}","meta":{{"p":"high"}}}}"#),
+        &mut seq,
+    );
+    assert!(up.ok, "unexpected error: {:?}", up.error);
+    assert_eq!(up.result.unwrap()["title"].as_str(), Some("Investigate"));
+}
+
+#[test]
+fn duplicate_explicit_entry_id_is_rejected_without_overwrite() {
+    use telostate::dialogue::{AppendEntryRequest, CreateDialogueRequest};
+    let mut cust = test_custodian();
+    cust.create_dialogue(CreateDialogueRequest {
+        dialogue_id: "d1".into(),
+        ..Default::default()
+    })
+    .unwrap();
+    cust.create_dialogue(CreateDialogueRequest {
+        dialogue_id: "d2".into(),
+        ..Default::default()
+    })
+    .unwrap();
+    cust.append_entry(AppendEntryRequest {
+        dialogue_id: "d1".into(),
+        entry_id: Some("dup-ent".into()),
+        kind: "message".into(),
+        payload: serde_json::json!({"text": "first"}),
+        ..Default::default()
+    })
+    .unwrap();
+    let err = cust
+        .append_entry(AppendEntryRequest {
+            dialogue_id: "d2".into(),
+            entry_id: Some("dup-ent".into()),
+            kind: "message".into(),
+            payload: serde_json::json!({"text": "second"}),
+            ..Default::default()
+        })
+        .unwrap_err();
+    assert!(matches!(err, TelostateError::RevisionConflict { .. }));
+    assert_eq!(
+        cust.get_entry("dup-ent").unwrap().payload["text"].as_str(),
+        Some("first")
+    );
+}

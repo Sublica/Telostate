@@ -464,3 +464,85 @@ func (c *Client) ListDocumentDeltas(ctx context.Context, dialogueID, docID strin
 	}, &out)
 	return out, err
 }
+
+type MarkTaskInFlightRequest struct {
+	TaskID             string `json:"task_id"`
+	WatchdogDeadlineMS *int64 `json:"watchdog_deadline_ms,omitempty"`
+	UpdatedAtMS        *int64 `json:"updated_at_ms,omitempty"`
+}
+
+type ListSubmissionsRequest struct {
+	DialogueID string `json:"dialogue_id,omitempty"`
+	Status     string `json:"status,omitempty"`
+	Limit      int    `json:"limit,omitempty"`
+}
+
+type MergeDocumentRequest struct {
+	DialogueID       string `json:"dialogue_id,omitempty"`
+	DocID            string `json:"doc_id"`
+	Patch            any    `json:"patch"`
+	ExpectedRevision *uint64 `json:"expected_revision,omitempty"`
+	DocKind          string `json:"doc_kind,omitempty"`
+	UpdatedAtMS      *int64 `json:"updated_at_ms,omitempty"`
+}
+
+func (c *Client) UpsertDialogue(ctx context.Context, req CreateDialogueRequest) (Dialogue, error) {
+	var out Dialogue
+	err := c.call(ctx, "upsert_dialogue", req, &out)
+	return out, err
+}
+
+func (c *Client) DeleteDialogue(ctx context.Context, dialogueID string) (bool, error) {
+	var out struct {
+		Deleted bool `json:"deleted"`
+	}
+	err := c.call(ctx, "delete_dialogue", map[string]string{"dialogue_id": dialogueID}, &out)
+	return out.Deleted, err
+}
+
+func (c *Client) GetEntry(ctx context.Context, entryID string) (Entry, error) {
+	var out Entry
+	err := c.call(ctx, "get_entry", map[string]string{"entry_id": entryID}, &out)
+	return out, err
+}
+
+func (c *Client) GetSubmission(ctx context.Context, submissionID string) (Submission, error) {
+	var out Submission
+	err := c.call(ctx, "get_submission", map[string]string{"submission_id": submissionID}, &out)
+	return out, err
+}
+
+func (c *Client) ListSubmissions(ctx context.Context, req ListSubmissionsRequest) ([]Submission, error) {
+	var out []Submission
+	err := c.call(ctx, "list_submissions", req, &out)
+	return out, err
+}
+
+func (c *Client) MarkTaskInFlight(ctx context.Context, req MarkTaskInFlightRequest) (Task, error) {
+	var out Task
+	err := c.call(ctx, "mark_task_in_flight", req, &out)
+	return out, err
+}
+
+func (c *Client) GetTask(ctx context.Context, taskID string) (Task, error) {
+	var out Task
+	err := c.call(ctx, "get_task", map[string]string{"task_id": taskID}, &out)
+	return out, err
+}
+
+func (c *Client) DeleteDocument(ctx context.Context, dialogueID, docID string) (bool, error) {
+	var out struct {
+		Deleted bool `json:"deleted"`
+	}
+	err := c.call(ctx, "delete_document", map[string]string{
+		"dialogue_id": dialogueID,
+		"doc_id":      docID,
+	}, &out)
+	return out.Deleted, err
+}
+
+func (c *Client) MergeDocument(ctx context.Context, req MergeDocumentRequest) (Document, error) {
+	var out Document
+	err := c.call(ctx, "merge_document", req, &out)
+	return out, err
+}

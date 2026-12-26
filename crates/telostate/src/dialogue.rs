@@ -24,9 +24,20 @@ pub fn now_unix_ms() -> i64 {
         .unwrap_or(0)
 }
 
-fn generate_id(prefix: &str, now_ms: i64) -> String {
+pub(crate) fn generate_id(prefix: &str, now_ms: i64) -> String {
     let seq = ID_COUNTER.fetch_add(1, Ordering::Relaxed);
-    format!("{prefix}-{now_ms}-{seq}")
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let pid = std::process::id();
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(prefix.as_bytes());
+    hasher.update(&nanos.to_le_bytes());
+    hasher.update(&pid.to_le_bytes());
+    hasher.update(&seq.to_le_bytes());
+    let hex = hasher.finalize().to_hex();
+    format!("{prefix}-{now_ms}-{}", &hex[..12])
 }
 
 fn default_true() -> bool {
@@ -37,7 +48,7 @@ fn default_empty_object() -> Value {
     Value::Object(Map::new())
 }
 
-fn deserialize_double_option<'de, T, D>(
+pub(crate) fn deserialize_double_option<'de, T, D>(
     deserializer: D,
 ) -> std::result::Result<Option<Option<T>>, D::Error>
 where
@@ -113,16 +124,17 @@ pub struct Dialogue {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct CreateDialogueRequest {
+    #[serde(default, alias = "dialogueId", alias = "id")]
     pub dialogue_id: String,
     #[serde(default)]
     pub title: String,
     #[serde(default)]
     pub status: Option<DialogueStatus>,
-    #[serde(default)]
+    #[serde(default, alias = "telosId")]
     pub telos_id: Option<String>,
     #[serde(default)]
     pub meta: Option<Value>,
-    #[serde(default)]
+    #[serde(default, alias = "createdAtMs")]
     pub created_at_ms: Option<i64>,
 }
 
@@ -144,22 +156,33 @@ pub struct ListDialoguesRequest {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct PatchDialogueRequest {
+    #[serde(alias = "dialogueId", alias = "id")]
     pub dialogue_id: String,
     #[serde(default)]
     pub title: Option<String>,
     #[serde(default)]
     pub status: Option<DialogueStatus>,
-    #[serde(default, deserialize_with = "deserialize_double_option")]
+    #[serde(
+        default,
+        alias = "activeLeafId",
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_double_option"
+    )]
     pub active_leaf_id: Option<Option<String>>,
-    #[serde(default, deserialize_with = "deserialize_double_option")]
+    #[serde(
+        default,
+        alias = "telosId",
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_double_option"
+    )]
     pub telos_id: Option<Option<String>>,
-    #[serde(default)]
+    #[serde(default, alias = "metaMerge")]
     pub meta_merge: Option<Value>,
-    #[serde(default)]
+    #[serde(default, alias = "metaReplace")]
     pub meta_replace: Option<Value>,
-    #[serde(default)]
+    #[serde(default, alias = "expectedRevision")]
     pub expected_revision: Option<u64>,
-    #[serde(default)]
+    #[serde(default, alias = "updatedAtMs")]
     pub updated_at_ms: Option<i64>,
 }
 
@@ -256,19 +279,26 @@ impl Default for AppendEntryRequest {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct UpdateEntryRequest {
+    #[serde(alias = "dialogueId")]
     pub dialogue_id: String,
+    #[serde(alias = "entryId")]
     pub entry_id: String,
     #[serde(default)]
     pub finalized: Option<bool>,
-    #[serde(default)]
+    #[serde(default, alias = "searchText")]
     pub search_text: Option<String>,
     #[serde(default)]
     pub payload: Option<Value>,
     #[serde(default)]
     pub blobs: Option<Vec<BlobRef>>,
-    #[serde(default, deserialize_with = "deserialize_double_option")]
+    #[serde(
+        default,
+        alias = "workspaceCommit",
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_double_option"
+    )]
     pub workspace_commit: Option<Option<String>>,
-    #[serde(default)]
+    #[serde(default, alias = "updatedAtMs")]
     pub updated_at_ms: Option<i64>,
 }
 
@@ -298,17 +328,19 @@ pub struct CheckoutLeafRequest {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ForkDialogueRequest {
+    #[serde(alias = "sourceDialogueId", alias = "source")]
     pub source_dialogue_id: String,
+    #[serde(default, alias = "newDialogueId")]
     pub new_dialogue_id: String,
-    #[serde(default)]
+    #[serde(default, alias = "atEntryId")]
     pub at_entry_id: Option<String>,
     #[serde(default)]
     pub title: Option<String>,
-    #[serde(default)]
+    #[serde(default, alias = "telosId")]
     pub telos_id: Option<String>,
     #[serde(default)]
     pub meta: Option<Value>,
-    #[serde(default)]
+    #[serde(default, alias = "createdAtMs")]
     pub created_at_ms: Option<i64>,
 }
 
@@ -405,11 +437,17 @@ pub struct EnqueueSubmissionRequest {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UpdateSubmissionStatusRequest {
+    #[serde(alias = "submissionId")]
     pub submission_id: String,
     pub status: SubmissionStatus,
-    #[serde(default, deserialize_with = "deserialize_double_option")]
+    #[serde(
+        default,
+        alias = "placedEntryId",
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_double_option"
+    )]
     pub placed_entry_id: Option<Option<String>>,
-    #[serde(default)]
+    #[serde(default, alias = "updatedAtMs")]
     pub updated_at_ms: Option<i64>,
 }
 
@@ -531,31 +569,32 @@ pub struct Task {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct BeginTaskRequest {
-    #[serde(default)]
+    #[serde(default, alias = "taskId")]
     pub task_id: Option<String>,
+    #[serde(alias = "dialogueId")]
     pub dialogue_id: String,
-    #[serde(default)]
+    #[serde(default, alias = "parentTaskId")]
     pub parent_task_id: Option<String>,
-    #[serde(default)]
+    #[serde(default, alias = "submissionId")]
     pub submission_id: Option<String>,
     pub kind: String,
-    #[serde(default)]
+    #[serde(default, alias = "actorId")]
     pub actor_id: Option<String>,
-    #[serde(default)]
+    #[serde(default, alias = "initialPhase")]
     pub initial_phase: Option<TaskPhase>,
-    #[serde(default)]
+    #[serde(default, alias = "replayPolicy")]
     pub replay_policy: ReplayPolicy,
-    #[serde(default)]
+    #[serde(default, alias = "maxAttempts")]
     pub max_attempts: Option<u32>,
-    #[serde(default)]
+    #[serde(default, alias = "externalSessionId")]
     pub external_session_id: Option<String>,
-    #[serde(default)]
+    #[serde(default, alias = "workspaceCommit")]
     pub workspace_commit: Option<String>,
-    #[serde(default)]
+    #[serde(default, alias = "watchdogDeadlineMs")]
     pub watchdog_deadline_ms: Option<i64>,
     #[serde(default)]
     pub intent: Value,
-    #[serde(default)]
+    #[serde(default, alias = "createdAtMs")]
     pub created_at_ms: Option<i64>,
 }
 
@@ -671,17 +710,19 @@ pub struct DocumentDelta {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct PutDocumentRequest {
-    #[serde(default)]
+    #[serde(default, alias = "dialogueId")]
     pub dialogue_id: String,
+    #[serde(alias = "docId")]
     pub doc_id: String,
+    #[serde(alias = "docKind")]
     pub doc_kind: String,
     #[serde(default)]
     pub snapshot: Value,
     #[serde(default)]
     pub delta: Option<Value>,
-    #[serde(default)]
+    #[serde(default, alias = "expectedRevision")]
     pub expected_revision: Option<u64>,
-    #[serde(default)]
+    #[serde(default, alias = "updatedAtMs")]
     pub updated_at_ms: Option<i64>,
 }
 
@@ -714,15 +755,19 @@ enum JsonlRecord {
     Patch {
         dialogue_id: String,
         entry_id: String,
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         finalized: Option<bool>,
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         search_text: Option<String>,
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         payload: Option<Value>,
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         blobs: Option<Vec<BlobRef>>,
-        #[serde(default, deserialize_with = "deserialize_double_option")]
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "deserialize_double_option"
+        )]
         workspace_commit: Option<Option<String>>,
         updated_at_ms: i64,
         dialogue_revision: u64,
@@ -758,22 +803,26 @@ impl Store {
     // ------------------------------------------------------------------------
 
     pub fn create_dialogue(&mut self, req: CreateDialogueRequest) -> Result<Dialogue> {
-        require_non_empty("dialogue_id", &req.dialogue_id)?;
+        let now = req.created_at_ms.unwrap_or_else(now_unix_ms);
+        let dialogue_id = if req.dialogue_id.trim().is_empty() {
+            generate_id("dlg", now)
+        } else {
+            req.dialogue_id
+        };
         let meta = req.meta.unwrap_or_else(default_empty_object);
         ensure_json_object("meta", &meta)?;
-        let now = req.created_at_ms.unwrap_or_else(now_unix_ms);
         let status = req.status.unwrap_or(DialogueStatus::Active);
 
         self.with_immediate_tx_and_backend(|tx, backend| {
-            if let Some(existing) = read_dialogue(tx, &req.dialogue_id)? {
+            if let Some(existing) = read_dialogue(tx, &dialogue_id)? {
                 return Err(TelostateError::RevisionConflict {
-                    resource: format!("dialogue:{}", req.dialogue_id),
+                    resource: format!("dialogue:{dialogue_id}"),
                     expected: 0,
                     actual: existing.revision,
                 });
             }
             let dialogue = Dialogue {
-                dialogue_id: req.dialogue_id,
+                dialogue_id,
                 title: req.title,
                 status,
                 active_leaf_id: None,
@@ -1000,6 +1049,13 @@ impl Store {
             let entry_id = match req.entry_id {
                 Some(id) => {
                     require_non_empty("entry_id", &id)?;
+                    if read_stored_entry(tx, &id)?.is_some() {
+                        return Err(TelostateError::RevisionConflict {
+                            resource: format!("entry:{id}"),
+                            expected: 0,
+                            actual: 1,
+                        });
+                    }
                     id
                 }
                 None => generate_id("ent", now),
@@ -1230,8 +1286,13 @@ impl Store {
 
     pub fn fork_dialogue(&mut self, req: ForkDialogueRequest) -> Result<ForkDialogueResult> {
         require_non_empty("source_dialogue_id", &req.source_dialogue_id)?;
-        require_non_empty("new_dialogue_id", &req.new_dialogue_id)?;
-        if req.source_dialogue_id == req.new_dialogue_id {
+        let now = req.created_at_ms.unwrap_or_else(now_unix_ms);
+        let new_dialogue_id = if req.new_dialogue_id.trim().is_empty() {
+            generate_id("dlg", now)
+        } else {
+            req.new_dialogue_id
+        };
+        if req.source_dialogue_id == new_dialogue_id {
             return Err(TelostateError::InvalidArgument(
                 "new_dialogue_id must differ from source_dialogue_id".into(),
             ));
@@ -1239,15 +1300,14 @@ impl Store {
         if let Some(ref m) = req.meta {
             ensure_json_object("meta", m)?;
         }
-        let now = req.created_at_ms.unwrap_or_else(now_unix_ms);
 
         self.with_immediate_tx_and_backend(|tx, backend| {
             let source = read_dialogue(tx, &req.source_dialogue_id)?.ok_or_else(|| {
                 TelostateError::NotFound(format!("dialogue {}", req.source_dialogue_id))
             })?;
-            if let Some(existing) = read_dialogue(tx, &req.new_dialogue_id)? {
+            if let Some(existing) = read_dialogue(tx, &new_dialogue_id)? {
                 return Err(TelostateError::RevisionConflict {
-                    resource: format!("dialogue:{}", req.new_dialogue_id),
+                    resource: format!("dialogue:{new_dialogue_id}"),
                     expected: 0,
                     actual: existing.revision,
                 });
@@ -1260,7 +1320,7 @@ impl Store {
             };
 
             let mut new_dlg = Dialogue {
-                dialogue_id: req.new_dialogue_id.clone(),
+                dialogue_id: new_dialogue_id.clone(),
                 title: req.title.unwrap_or_else(|| source.title.clone()),
                 status: DialogueStatus::Active,
                 active_leaf_id: None,
@@ -1280,7 +1340,7 @@ impl Store {
             let mut copied = Vec::with_capacity(ancestry.len());
             for (idx, old_entry) in ancestry.into_iter().enumerate() {
                 let seq = (idx as u64) + 1;
-                let new_entry_id = format!("{}:{seq}", req.new_dialogue_id);
+                let new_entry_id = format!("{new_dialogue_id}:{seq}");
                 let new_parent = old_entry
                     .parent_id
                     .as_ref()
@@ -1290,7 +1350,7 @@ impl Store {
                 // Share stored payload stubs and CAS BlobRefs zero-copy.
                 let new_entry = Entry {
                     entry_id: new_entry_id.clone(),
-                    dialogue_id: req.new_dialogue_id.clone(),
+                    dialogue_id: new_dialogue_id.clone(),
                     seq,
                     parent_id: new_parent,
                     kind: old_entry.kind,
@@ -1978,6 +2038,89 @@ impl Store {
                 )?;
             }
 
+            Ok(doc)
+        })
+    }
+
+    pub fn merge_document(
+        &mut self,
+        dialogue_id: &str,
+        doc_id: &str,
+        patch: Value,
+        expected_revision: Option<u64>,
+        doc_kind: Option<String>,
+        updated_at_ms: Option<i64>,
+    ) -> Result<Document> {
+        require_non_empty("doc_id", doc_id)?;
+        ensure_json_object("patch", &patch)?;
+        let now = updated_at_ms.unwrap_or_else(now_unix_ms);
+
+        self.with_immediate_tx(|tx| {
+            let existing = read_document(tx, dialogue_id, doc_id)?;
+            let current_rev = existing.as_ref().map_or(0, |d| d.revision);
+            if let Some(expected) = expected_revision
+                && current_rev != expected
+            {
+                return Err(TelostateError::RevisionConflict {
+                    resource: format!("document:{dialogue_id}:{doc_id}"),
+                    expected,
+                    actual: current_rev,
+                });
+            }
+            let (mut snapshot, resolved_kind) = match existing {
+                Some(doc) => (doc.snapshot, doc_kind.unwrap_or(doc.doc_kind)),
+                None => (
+                    default_empty_object(),
+                    doc_kind.unwrap_or_else(|| "state".into()),
+                ),
+            };
+            merge_json_object(&mut snapshot, patch.clone())?;
+            let next_rev = current_rev + 1;
+            let doc = Document {
+                dialogue_id: dialogue_id.to_owned(),
+                doc_id: doc_id.to_owned(),
+                doc_kind: resolved_kind,
+                revision: next_rev,
+                snapshot,
+                updated_at_ms: now,
+            };
+            let snapshot_json = serde_json::to_string(&doc.snapshot)?;
+            tx.execute(
+                "INSERT INTO telostate_documents (
+                    dialogue_id, doc_id, doc_kind, revision, snapshot_json, updated_at_ms
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                 ON CONFLICT(dialogue_id, doc_id) DO UPDATE SET
+                    doc_kind = excluded.doc_kind,
+                    revision = excluded.revision,
+                    snapshot_json = excluded.snapshot_json,
+                    updated_at_ms = excluded.updated_at_ms",
+                params![
+                    doc.dialogue_id,
+                    doc.doc_id,
+                    doc.doc_kind,
+                    doc.revision,
+                    snapshot_json,
+                    doc.updated_at_ms,
+                ],
+            )?;
+            let delta_json = serde_json::to_string(&patch)?;
+            tx.execute(
+                "INSERT OR REPLACE INTO telostate_document_deltas (
+                    dialogue_id, doc_id, revision, delta_json, created_at_ms
+                 ) VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![doc.dialogue_id, doc.doc_id, doc.revision, delta_json, now],
+            )?;
+            tx.execute(
+                "DELETE FROM telostate_document_deltas
+                 WHERE dialogue_id = ?1 AND doc_id = ?2
+                   AND revision NOT IN (
+                       SELECT revision FROM telostate_document_deltas
+                       WHERE dialogue_id = ?1 AND doc_id = ?2
+                       ORDER BY revision DESC
+                       LIMIT ?3
+                   )",
+                params![doc.dialogue_id, doc.doc_id, DOCUMENT_DELTA_RETENTION as i64],
+            )?;
             Ok(doc)
         })
     }

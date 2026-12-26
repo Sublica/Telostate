@@ -6,6 +6,7 @@ use crate::dialogue::{
     ListSubmissionsRequest, ListTasksRequest, MarkTaskInFlightRequest, PatchDialogueRequest,
     PutDocumentRequest, RebuildReport, SearchEntriesRequest, SettleTaskRequest, Submission,
     SuspendTaskRequest, Task, UpdateEntryRequest, UpdateSubmissionStatusRequest, WakeTaskRequest,
+    deserialize_double_option, generate_id, now_unix_ms,
 };
 use crate::model::{
     AnchorProjection, ArchivedEpoch, ClosureCondition, DEFAULT_MAX_WORKING_SLOTS, OriginState,
@@ -14,36 +15,140 @@ use crate::model::{
 use crate::store::{Store, insert_epoch_archive, read_triad, upsert_triad};
 use crate::{Result, TelostateError};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ConditionInput {
+    #[serde(default, alias = "conditionId", alias = "id")]
     pub condition_id: String,
+    #[serde(alias = "desc")]
     pub description: String,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum ConditionItem {
+    Text(String),
+    Full(ConditionInput),
+}
+
+fn deserialize_conditions<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Vec<ConditionInput>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let items: Vec<ConditionItem> = Vec::deserialize(deserializer)?;
+    Ok(items
+        .into_iter()
+        .map(|item| match item {
+            ConditionItem::Text(description) => ConditionInput {
+                condition_id: String::new(),
+                description,
+            },
+            ConditionItem::Full(input) => input,
+        })
+        .collect())
+}
+
+fn deserialize_optional_conditions<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Option<Vec<ConditionInput>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let opt: Option<Vec<ConditionItem>> = Option::deserialize(deserializer)?;
+    Ok(opt.map(|items| {
+        items
+            .into_iter()
+            .map(|item| match item {
+                ConditionItem::Text(description) => ConditionInput {
+                    condition_id: String::new(),
+                    description,
+                },
+                ConditionItem::Full(input) => input,
+            })
+            .collect()
+    }))
+}
+
+fn normalize_conditions(
+    inputs: Vec<ConditionInput>,
+    empty_err: &str,
+) -> Result<Vec<ClosureCondition>> {
+    if inputs.is_empty() {
+        return Err(TelostateError::InvalidArgument(empty_err.into()));
+    }
+    let mut explicit_ids: HashSet<String> = HashSet::new();
+    for c in &inputs {
+        let id = c.condition_id.trim();
+        if !id.is_empty() && !explicit_ids.insert(id.to_owned()) {
+            return Err(TelostateError::InvalidArgument(format!(
+                "duplicate condition_id: {id}"
+            )));
+        }
+    }
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut next_idx: usize = 1;
+    let mut out = Vec::with_capacity(inputs.len());
+    for c in inputs {
+        if c.description.trim().is_empty() {
+            return Err(TelostateError::InvalidArgument(
+                "condition description must not be empty".into(),
+            ));
+        }
+        let condition_id = if c.condition_id.trim().is_empty() {
+            loop {
+                let candidate = format!("c{next_idx}");
+                next_idx += 1;
+                if !explicit_ids.contains(&candidate) && !seen.contains(&candidate) {
+                    break candidate;
+                }
+            }
+        } else {
+            c.condition_id.trim().to_owned()
+        };
+        if !seen.insert(condition_id.clone()) {
+            return Err(TelostateError::InvalidArgument(format!(
+                "duplicate condition_id: {condition_id}"
+            )));
+        }
+        out.push(ClosureCondition {
+            condition_id,
+            description: c.description,
+            satisfied: false,
+            evidence_ref: None,
+            evidence_digest: None,
+        });
+    }
+    Ok(out)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CreateTriadRequest {
+    #[serde(default, alias = "telosId", alias = "id")]
     pub telos_id: String,
+    #[serde(alias = "originSummary", alias = "origin")]
     pub origin_summary: String,
-    #[serde(default)]
+    #[serde(default, alias = "baselineRef")]
     pub baseline_ref: Option<String>,
     #[serde(default)]
     pub invariants: Vec<String>,
     pub objective: String,
+    #[serde(deserialize_with = "deserialize_conditions")]
     pub conditions: Vec<ConditionInput>,
-    #[serde(default)]
+    #[serde(default, alias = "initialFocus", alias = "focus")]
     pub initial_focus: Option<String>,
-    #[serde(default)]
+    #[serde(default, alias = "maxWorkingSlots", alias = "maxSlots")]
     pub max_working_slots: Option<usize>,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 pub struct PatchWorkingRequest {
     pub telos_id: String,
     #[serde(default)]
     pub focus: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub set_blocker: Option<Option<String>>,
     #[serde(default)]
     pub put_slots: BTreeMap<String, String>,
@@ -51,43 +156,101 @@ pub struct PatchWorkingRequest {
     pub drop_slots: Vec<String>,
 }
 
+impl<'de> Deserialize<'de> for PatchWorkingRequest {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        struct Wire {
+            #[serde(alias = "telosId", alias = "id")]
+            telos_id: String,
+            #[serde(default)]
+            focus: Option<String>,
+            #[serde(
+                default,
+                alias = "setBlocker",
+                alias = "blocker",
+                deserialize_with = "deserialize_double_option"
+            )]
+            set_blocker: Option<Option<String>>,
+            #[serde(default, alias = "clearBlocker")]
+            clear_blocker: bool,
+            #[serde(default, alias = "putSlots")]
+            put_slots: BTreeMap<String, String>,
+            #[serde(default, alias = "dropSlots")]
+            drop_slots: Vec<String>,
+        }
+        let wire = Wire::deserialize(deserializer)?;
+        if wire.clear_blocker && matches!(wire.set_blocker, Some(Some(_))) {
+            return Err(serde::de::Error::custom(
+                "cannot specify both clear_blocker and a non-null set_blocker",
+            ));
+        }
+        let set_blocker = if wire.clear_blocker {
+            Some(None)
+        } else {
+            wire.set_blocker
+        };
+        Ok(Self {
+            telos_id: wire.telos_id,
+            focus: wire.focus,
+            set_blocker,
+            put_slots: wire.put_slots,
+            drop_slots: wire.drop_slots,
+        })
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RecordEvidenceRequest {
+    #[serde(alias = "telosId", alias = "id")]
     pub telos_id: String,
+    #[serde(alias = "conditionId", alias = "condition")]
     pub condition_id: String,
+    #[serde(alias = "evidenceRef", alias = "ref")]
     pub evidence_ref: String,
-    #[serde(default)]
+    #[serde(default, alias = "evidenceDigest", alias = "digest")]
     pub evidence_digest: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TryCloseRequest {
+    #[serde(alias = "telosId", alias = "id")]
     pub telos_id: String,
-    #[serde(default)]
+    #[serde(default, alias = "baselineRegressed")]
     pub baseline_regressed: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RewindRequest {
+    #[serde(alias = "telosId", alias = "id")]
     pub telos_id: String,
     pub reason: String,
-    #[serde(default)]
+    #[serde(default, alias = "clearConditionEvidence")]
     pub clear_condition_evidence: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AdvanceEpochRequest {
+    #[serde(alias = "telosId", alias = "id")]
     pub telos_id: String,
+    #[serde(alias = "newOriginSummary", alias = "origin")]
     pub new_origin_summary: String,
-    #[serde(default)]
+    #[serde(default, alias = "newBaselineRef", alias = "baselineRef")]
     pub new_baseline_ref: Option<String>,
-    #[serde(default)]
+    #[serde(default, alias = "newInvariants")]
     pub new_invariants: Option<Vec<String>>,
-    #[serde(default)]
+    #[serde(default, alias = "updatedObjective", alias = "objective")]
     pub updated_objective: Option<String>,
-    #[serde(default)]
+    #[serde(
+        default,
+        alias = "replaceConditions",
+        alias = "conditions",
+        deserialize_with = "deserialize_optional_conditions"
+    )]
     pub replace_conditions: Option<Vec<ConditionInput>>,
-    #[serde(default)]
+    #[serde(default, alias = "carrySlotKeys")]
     pub carry_slot_keys: Vec<String>,
 }
 
@@ -101,11 +264,15 @@ impl Custodian {
     }
 
     pub fn create_triad(&mut self, req: CreateTriadRequest) -> Result<TriadRecord> {
-        if req.conditions.is_empty() {
-            return Err(TelostateError::InvalidArgument(
-                "telos requires at least one closure condition".into(),
-            ));
-        }
+        let conditions = normalize_conditions(
+            req.conditions,
+            "telos requires at least one closure condition",
+        )?;
+        let telos_id = if req.telos_id.trim().is_empty() {
+            generate_id("telos", now_unix_ms())
+        } else {
+            req.telos_id
+        };
         let origin = OriginState {
             epoch: 1,
             summary: req.origin_summary,
@@ -117,24 +284,13 @@ impl Custodian {
             focus,
             req.max_working_slots.unwrap_or(DEFAULT_MAX_WORKING_SLOTS),
         );
-        let conditions = req
-            .conditions
-            .into_iter()
-            .map(|c| ClosureCondition {
-                condition_id: c.condition_id,
-                description: c.description,
-                satisfied: false,
-                evidence_ref: None,
-                evidence_digest: None,
-            })
-            .collect();
         let telos = TelosSpec {
             objective: req.objective,
             revision: 1,
             conditions,
         };
         let rec = TriadRecord {
-            telos_id: req.telos_id.clone(),
+            telos_id: telos_id.clone(),
             status: TriadStatus::Active,
             origin,
             working,
@@ -142,8 +298,8 @@ impl Custodian {
         };
 
         self.store.with_immediate_tx(|tx| {
-            if read_triad(tx, &req.telos_id)?.is_some() {
-                return Err(TelostateError::OriginImmutable(req.telos_id));
+            if read_triad(tx, &telos_id)?.is_some() {
+                return Err(TelostateError::OriginImmutable(telos_id));
             }
             upsert_triad(tx, &rec)?;
             Ok(rec)
@@ -291,21 +447,8 @@ impl Custodian {
                 rec.working.focus = rec.telos.objective.clone();
             }
             if let Some(conds) = req.replace_conditions {
-                if conds.is_empty() {
-                    return Err(TelostateError::InvalidArgument(
-                        "replace_conditions must not be empty".into(),
-                    ));
-                }
-                rec.telos.conditions = conds
-                    .into_iter()
-                    .map(|c| ClosureCondition {
-                        condition_id: c.condition_id,
-                        description: c.description,
-                        satisfied: false,
-                        evidence_ref: None,
-                        evidence_digest: None,
-                    })
-                    .collect();
+                rec.telos.conditions =
+                    normalize_conditions(conds, "replace_conditions must not be empty")?;
                 rec.telos.revision += 1;
             }
             rec.status = TriadStatus::Active;

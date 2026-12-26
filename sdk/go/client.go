@@ -86,11 +86,12 @@ type CreateTriadRequest struct {
 }
 
 type PatchWorkingRequest struct {
-	TelosID    string            `json:"telos_id"`
-	Focus      *string           `json:"focus,omitempty"`
-	SetBlocker **string          `json:"set_blocker,omitempty"`
-	PutSlots   map[string]string `json:"put_slots,omitempty"`
-	DropSlots  []string          `json:"drop_slots,omitempty"`
+	TelosID      string            `json:"telos_id"`
+	Focus        *string           `json:"focus,omitempty"`
+	SetBlocker   **string          `json:"set_blocker,omitempty"`
+	ClearBlocker bool              `json:"clear_blocker,omitempty"`
+	PutSlots     map[string]string `json:"put_slots,omitempty"`
+	DropSlots    []string          `json:"drop_slots,omitempty"`
 }
 
 type RecordEvidenceRequest struct {
@@ -128,10 +129,33 @@ type OriginState struct {
 	Invariants  []string `json:"invariants"`
 }
 
+type WorkingSlot struct {
+	Value      string `json:"value"`
+	Revision   uint64 `json:"revision"`
+	TouchedSeq uint64 `json:"touched_seq"`
+}
+
 type WorkingState struct {
-	Focus       string `json:"focus"`
-	Blocker     string `json:"blocker"`
-	RewindCount uint32 `json:"rewind_count"`
+	Focus       string                 `json:"focus"`
+	Blocker     string                 `json:"blocker"`
+	MaxSlots    int                    `json:"max_slots"`
+	TouchClock  uint64                 `json:"touch_clock"`
+	RewindCount uint32                 `json:"rewind_count"`
+	Slots       map[string]WorkingSlot `json:"slots"`
+}
+
+type ClosureCondition struct {
+	ConditionID    string `json:"condition_id"`
+	Description    string `json:"description"`
+	Satisfied      bool   `json:"satisfied"`
+	EvidenceRef    string `json:"evidence_ref"`
+	EvidenceDigest string `json:"evidence_digest"`
+}
+
+type TelosSpec struct {
+	Objective  string             `json:"objective"`
+	Revision   uint32             `json:"revision"`
+	Conditions []ClosureCondition `json:"conditions"`
 }
 
 type TriadRecord struct {
@@ -139,6 +163,67 @@ type TriadRecord struct {
 	Status  string       `json:"status"`
 	Origin  OriginState  `json:"origin"`
 	Working WorkingState `json:"working"`
+	Telos   TelosSpec    `json:"telos"`
+}
+
+type ArchivedEpoch struct {
+	TelosID       string       `json:"telos_id"`
+	Epoch         uint32       `json:"epoch"`
+	Origin        OriginState  `json:"origin"`
+	FinalWorking  WorkingState `json:"final_working"`
+	TelosSnapshot TelosSpec    `json:"telos_snapshot"`
+}
+
+// AdvanceEpochBuilder preserves intentional empty collections (such as
+// clearing invariants to []) that struct omitempty tags would otherwise drop.
+type AdvanceEpochBuilder struct {
+	payload map[string]any
+}
+
+func NewAdvanceEpoch(telosID, newOriginSummary string) *AdvanceEpochBuilder {
+	return &AdvanceEpochBuilder{
+		payload: map[string]any{
+			"telos_id":           telosID,
+			"new_origin_summary": newOriginSummary,
+		},
+	}
+}
+
+func (b *AdvanceEpochBuilder) ClearInvariants() *AdvanceEpochBuilder {
+	b.payload["new_invariants"] = []string{}
+	return b
+}
+
+func (b *AdvanceEpochBuilder) Invariants(items []string) *AdvanceEpochBuilder {
+	if items == nil {
+		items = []string{}
+	}
+	b.payload["new_invariants"] = items
+	return b
+}
+
+func (b *AdvanceEpochBuilder) BaselineRef(ref string) *AdvanceEpochBuilder {
+	b.payload["new_baseline_ref"] = ref
+	return b
+}
+
+func (b *AdvanceEpochBuilder) Objective(objective string) *AdvanceEpochBuilder {
+	b.payload["updated_objective"] = objective
+	return b
+}
+
+func (b *AdvanceEpochBuilder) ReplaceConditions(conds []ConditionInput) *AdvanceEpochBuilder {
+	b.payload["replace_conditions"] = conds
+	return b
+}
+
+func (b *AdvanceEpochBuilder) CarrySlotKeys(keys []string) *AdvanceEpochBuilder {
+	b.payload["carry_slot_keys"] = keys
+	return b
+}
+
+func (b *AdvanceEpochBuilder) Payload() map[string]any {
+	return b.payload
 }
 
 type AnchorProjection struct {
@@ -312,6 +397,35 @@ func (c *Client) RewindToOrigin(ctx context.Context, req RewindRequest) (TriadRe
 func (c *Client) AdvanceEpoch(ctx context.Context, req AdvanceEpochRequest) (TriadRecord, error) {
 	var out TriadRecord
 	err := c.call(ctx, "advance_epoch", req, &out)
+	return out, err
+}
+
+// Call invokes any telostate.runtime.v1 operation directly.
+func (c *Client) Call(ctx context.Context, op string, payload any, out any) error {
+	return c.call(ctx, op, payload, out)
+}
+
+func (c *Client) Describe(ctx context.Context) (json.RawMessage, error) {
+	var out json.RawMessage
+	err := c.call(ctx, "describe", map[string]any{}, &out)
+	return out, err
+}
+
+func (c *Client) GetTriad(ctx context.Context, telosID string) (TriadRecord, error) {
+	var out TriadRecord
+	err := c.call(ctx, "get_triad", map[string]string{"telos_id": telosID}, &out)
+	return out, err
+}
+
+func (c *Client) ListArchives(ctx context.Context, telosID string) ([]ArchivedEpoch, error) {
+	var out []ArchivedEpoch
+	err := c.call(ctx, "list_archives", map[string]string{"telos_id": telosID}, &out)
+	return out, err
+}
+
+func (c *Client) AdvanceEpochBuilt(ctx context.Context, builder *AdvanceEpochBuilder) (TriadRecord, error) {
+	var out TriadRecord
+	err := c.call(ctx, "advance_epoch", builder.Payload(), &out)
 	return out, err
 }
 

@@ -1,3 +1,12 @@
+use crate::dialogue::{
+    AppendEntryRequest, BeginTaskRequest, BindTaskExternalSessionRequest, BlobRef,
+    BootRecoveryReport, CancelTaskRequest, CheckoutLeafRequest, CreateDialogueRequest, Dialogue,
+    Document, DocumentDelta, EnqueueSubmissionRequest, Entry, FailTaskRequest, ForkDialogueRequest,
+    ForkDialogueResult, ListDialoguesRequest, ListDocumentsRequest, ListEntriesRequest,
+    ListSubmissionsRequest, ListTasksRequest, MarkTaskInFlightRequest, PatchDialogueRequest,
+    PutDocumentRequest, RebuildReport, SearchEntriesRequest, SettleTaskRequest, Submission,
+    SuspendTaskRequest, Task, UpdateEntryRequest, UpdateSubmissionStatusRequest, WakeTaskRequest,
+};
 use crate::model::{
     AnchorProjection, ArchivedEpoch, ClosureCondition, DEFAULT_MAX_WORKING_SLOTS, OriginState,
     TelosSpec, TriadRecord, TriadStatus, WorkingState,
@@ -325,6 +334,178 @@ impl Custodian {
             working_summary: rec.working.compact_summary(),
             unsatisfied_conditions,
         })
+    }
+
+    // ------------------------------------------------------------------------
+    // Dialogue Runtime Primitives (delegated to Store)
+    // ------------------------------------------------------------------------
+
+    pub fn put_blob(&self, bytes: &[u8], media_type: &str) -> Result<BlobRef> {
+        self.store.put_blob(bytes, media_type)
+    }
+
+    pub fn get_blob(&self, digest: &str) -> Result<Vec<u8>> {
+        self.store.get_blob(digest)
+    }
+
+    pub fn create_dialogue(&mut self, req: CreateDialogueRequest) -> Result<Dialogue> {
+        self.store.create_dialogue(req)
+    }
+
+    pub fn upsert_dialogue(&mut self, req: CreateDialogueRequest) -> Result<Dialogue> {
+        self.store.upsert_dialogue(req)
+    }
+
+    pub fn get_dialogue(&self, dialogue_id: &str) -> Result<Dialogue> {
+        self.store.get_dialogue(dialogue_id)
+    }
+
+    pub fn list_dialogues(&self, req: ListDialoguesRequest) -> Result<Vec<Dialogue>> {
+        self.store.list_dialogues(req)
+    }
+
+    pub fn patch_dialogue(&mut self, req: PatchDialogueRequest) -> Result<Dialogue> {
+        self.store.patch_dialogue(req)
+    }
+
+    pub fn delete_dialogue(&mut self, dialogue_id: &str) -> Result<bool> {
+        self.store.delete_dialogue(dialogue_id)
+    }
+
+    pub fn append_entry(&mut self, req: AppendEntryRequest) -> Result<Entry> {
+        self.store.append_entry(req)
+    }
+
+    pub fn update_entry(&mut self, req: UpdateEntryRequest) -> Result<Entry> {
+        self.store.update_entry(req)
+    }
+
+    pub fn finalize_entry(&mut self, req: UpdateEntryRequest) -> Result<Entry> {
+        self.store.finalize_entry(req)
+    }
+
+    pub fn get_entry(&self, entry_id: &str) -> Result<Entry> {
+        self.store.get_entry(entry_id)
+    }
+
+    pub fn list_entries(&self, req: ListEntriesRequest) -> Result<Vec<Entry>> {
+        self.store.list_entries(req)
+    }
+
+    pub fn checkout_leaf(
+        &mut self,
+        dialogue_id: &str,
+        leaf_id: Option<String>,
+    ) -> Result<Dialogue> {
+        self.store.checkout_leaf(dialogue_id, leaf_id)
+    }
+
+    pub fn checkout_leaf_at(&mut self, req: CheckoutLeafRequest) -> Result<Dialogue> {
+        self.store.checkout_leaf_at(req)
+    }
+
+    pub fn fork_dialogue(&mut self, req: ForkDialogueRequest) -> Result<ForkDialogueResult> {
+        self.store.fork_dialogue(req)
+    }
+
+    pub fn search_entries(&self, req: SearchEntriesRequest) -> Result<Vec<Entry>> {
+        self.store.search_entries(req)
+    }
+
+    pub fn rebuild_index_from_jsonl(&mut self) -> Result<RebuildReport> {
+        self.store.rebuild_index_from_jsonl()
+    }
+
+    pub fn enqueue_submission(&mut self, req: EnqueueSubmissionRequest) -> Result<Submission> {
+        self.store.enqueue_submission(req)
+    }
+
+    pub fn update_submission_status(
+        &mut self,
+        req: UpdateSubmissionStatusRequest,
+    ) -> Result<Submission> {
+        self.store.update_submission_status(req)
+    }
+
+    pub fn get_submission(&self, submission_id: &str) -> Result<Submission> {
+        self.store.get_submission(submission_id)
+    }
+
+    pub fn list_submissions(&self, req: ListSubmissionsRequest) -> Result<Vec<Submission>> {
+        self.store.list_submissions(req)
+    }
+
+    pub fn begin_task(&mut self, req: BeginTaskRequest) -> Result<Task> {
+        self.store.begin_task(req)
+    }
+
+    pub fn mark_task_in_flight(&mut self, req: MarkTaskInFlightRequest) -> Result<Task> {
+        self.store.mark_task_in_flight(req)
+    }
+
+    pub fn bind_task_external_session(
+        &mut self,
+        req: BindTaskExternalSessionRequest,
+    ) -> Result<Task> {
+        self.store.bind_task_external_session(req)
+    }
+
+    pub fn suspend_task(&mut self, req: SuspendTaskRequest) -> Result<Task> {
+        self.store.suspend_task(req)
+    }
+
+    pub fn wake_task(&mut self, req: WakeTaskRequest) -> Result<Task> {
+        self.store.wake_task(req)
+    }
+
+    pub fn settle_task(&mut self, req: SettleTaskRequest) -> Result<Task> {
+        self.store.settle_task(req)
+    }
+
+    pub fn fail_task(&mut self, req: FailTaskRequest) -> Result<Task> {
+        self.store.fail_task(req)
+    }
+
+    pub fn cancel_task(&mut self, req: CancelTaskRequest) -> Result<Task> {
+        self.store.cancel_task(req)
+    }
+
+    pub fn get_task(&self, task_id: &str) -> Result<Task> {
+        self.store.get_task(task_id)
+    }
+
+    pub fn list_tasks(&self, req: ListTasksRequest) -> Result<Vec<Task>> {
+        self.store.list_tasks(req)
+    }
+
+    pub fn recover_tasks_on_boot(&mut self, now_ms: i64) -> Result<BootRecoveryReport> {
+        self.store.recover_tasks_on_boot(now_ms)
+    }
+
+    pub fn put_document(&mut self, req: PutDocumentRequest) -> Result<Document> {
+        self.store.put_document(req)
+    }
+
+    pub fn get_document(&self, dialogue_id: &str, doc_id: &str) -> Result<Document> {
+        self.store.get_document(dialogue_id, doc_id)
+    }
+
+    pub fn list_documents(&self, req: ListDocumentsRequest) -> Result<Vec<Document>> {
+        self.store.list_documents(req)
+    }
+
+    pub fn list_document_deltas(
+        &self,
+        dialogue_id: &str,
+        doc_id: &str,
+        since_revision: u64,
+    ) -> Result<Vec<DocumentDelta>> {
+        self.store
+            .list_document_deltas(dialogue_id, doc_id, since_revision)
+    }
+
+    pub fn delete_document(&mut self, dialogue_id: &str, doc_id: &str) -> Result<bool> {
+        self.store.delete_document(dialogue_id, doc_id)
     }
 }
 

@@ -26,6 +26,7 @@ var (
 type Config struct {
 	Binary   string
 	Database string
+	RootDir  string
 	ExtraEnv []string
 }
 
@@ -159,13 +160,27 @@ func Binary() string {
 }
 
 func NewClient(cfg Config) (*Client, error) {
-	if !filepath.IsAbs(cfg.Database) {
+	var args []string
+	switch {
+	case cfg.RootDir != "" && cfg.Database != "":
+		return nil, ErrConfiguration
+	case cfg.RootDir != "":
+		if !filepath.IsAbs(cfg.RootDir) {
+			return nil, ErrConfiguration
+		}
+		args = []string{"serve", "--root", cfg.RootDir}
+	case cfg.Database != "":
+		if !filepath.IsAbs(cfg.Database) {
+			return nil, ErrConfiguration
+		}
+		args = []string{"serve", "--db", cfg.Database}
+	default:
 		return nil, ErrConfiguration
 	}
 	if strings.TrimSpace(cfg.Binary) == "" {
 		cfg.Binary = Binary()
 	}
-	cmd := exec.Command(cfg.Binary, "serve", "--db", cfg.Database)
+	cmd := exec.Command(cfg.Binary, args...)
 	cmd.Env = append(os.Environ(), cfg.ExtraEnv...)
 
 	stdin, err := cmd.StdinPipe()

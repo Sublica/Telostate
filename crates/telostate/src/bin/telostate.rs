@@ -29,8 +29,18 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
 
-    let db_path = flag_value(&args, "--db").ok_or("missing required --db <sqlite-path>")?;
-    let store = Store::open(db_path)?;
+    let root_dir = flag_value(&args, "--root");
+    let db_path = flag_value(&args, "--db");
+    let store = match (root_dir, db_path) {
+        (Some(_), Some(_)) => {
+            return Err("specify either --root <dir> or --db <sqlite-path>, not both".into());
+        }
+        (Some(root), None) => Store::open_root(root)?,
+        (None, Some(db)) => Store::open(db)?,
+        (None, None) => {
+            return Err("missing required --root <dir> or --db <sqlite-path>".into());
+        }
+    };
     let mut cust = Custodian::new(store);
 
     match cmd {
@@ -112,6 +122,6 @@ fn flag_value(args: &[String], flag: &str) -> Option<String> {
 
 fn print_usage() {
     println!(
-        "Usage: telostate <serve|create|patch|evidence|close|rewind|advance-epoch|anchor> --db <sqlite-path> [--id <telos_id>] [--json <payload>]"
+        "Usage: telostate <serve|create|patch|evidence|close|rewind|advance-epoch|anchor> (--root <dir> | --db <sqlite-path>) [--id <telos_id>] [--json <payload>]"
     );
 }

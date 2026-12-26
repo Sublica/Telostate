@@ -1,4 +1,5 @@
 pub mod custodian;
+pub mod dialogue;
 pub mod model;
 pub mod protocol;
 pub mod store;
@@ -19,10 +20,24 @@ pub enum TelostateError {
     BaselineRegression(String),
     #[error("unsatisfied_closure_conditions: {0:?}")]
     UnsatisfiedConditions(Vec<String>),
+    #[error("revision_conflict: {resource} expected revision {expected}, actual {actual}")]
+    RevisionConflict {
+        resource: String,
+        expected: u64,
+        actual: u64,
+    },
+    #[error("invalid_state_transition: {resource} cannot transition from {from} to {to}")]
+    InvalidStateTransition {
+        resource: String,
+        from: String,
+        to: String,
+    },
     #[error("invalid_argument: {0}")]
     InvalidArgument(String),
     #[error("storage_error: {0}")]
     Storage(#[from] rusqlite::Error),
+    #[error("io_error: {0}")]
+    Io(#[from] std::io::Error),
     #[error("serialization_error: {0}")]
     Serialization(#[from] serde_json::Error),
 }

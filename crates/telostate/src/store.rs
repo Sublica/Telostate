@@ -1,7 +1,12 @@
 use crate::model::{ArchivedEpoch, TriadRecord, TriadStatus};
 use crate::{Result, TelostateError};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
-use std::path::Path;
+use std::cell::RefCell;
+use std::collections::BTreeMap;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 const SCHEMA_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS telostate_triads (
@@ -24,30 +29,207 @@ CREATE TABLE IF NOT EXISTS telostate_epoch_archives (
     PRIMARY KEY (telos_id, epoch),
     FOREIGN KEY (telos_id) REFERENCES telostate_triads(telos_id) ON DELETE CASCADE
 );
+
+CREATE TABLE IF NOT EXISTS telostate_dialogues (
+    dialogue_id TEXT PRIMARY KEY,
+    title TEXT NOT NULL,
+    status TEXT NOT NULL,
+    active_leaf_id TEXT,
+    telos_id TEXT,
+    revision INTEGER NOT NULL,
+    created_at_ms INTEGER NOT NULL,
+    updated_at_ms INTEGER NOT NULL,
+    meta_json TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_telostate_dialogues_updated
+    ON telostate_dialogues (status, updated_at_ms DESC, dialogue_id DESC);
+CREATE INDEX IF NOT EXISTS idx_telostate_dialogues_telos
+    ON telostate_dialogues (telos_id);
+
+CREATE TABLE IF NOT EXISTS telostate_entries (
+    entry_id TEXT PRIMARY KEY,
+    dialogue_id TEXT NOT NULL,
+    seq INTEGER NOT NULL,
+    parent_id TEXT,
+    kind TEXT NOT NULL,
+    actor_id TEXT,
+    causation_id TEXT,
+    correlation_id TEXT,
+    workspace_commit TEXT,
+    finalized INTEGER NOT NULL,
+    created_at_ms INTEGER NOT NULL,
+    search_text TEXT NOT NULL,
+    payload_json TEXT NOT NULL,
+    blobs_json TEXT NOT NULL,
+    UNIQUE (dialogue_id, seq),
+    FOREIGN KEY (dialogue_id) REFERENCES telostate_dialogues(dialogue_id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS idx_telostate_entries_dialogue_seq
+    ON telostate_entries (dialogue_id, seq);
+CREATE INDEX IF NOT EXISTS idx_telostate_entries_parent
+    ON telostate_entries (dialogue_id, parent_id);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS telostate_entries_fts USING fts5(
+    entry_id UNINDEXED,
+    dialogue_id UNINDEXED,
+    kind UNINDEXED,
+    search_text
+);
+
+CREATE TABLE IF NOT EXISTS telostate_submissions (
+    submission_id TEXT PRIMARY KEY,
+    dialogue_id TEXT NOT NULL,
+    idempotency_key TEXT NOT NULL,
+    actor_id TEXT,
+    kind TEXT NOT NULL,
+    status TEXT NOT NULL,
+    placed_entry_id TEXT,
+    payload_json TEXT NOT NULL,
+    created_at_ms INTEGER NOT NULL,
+    updated_at_ms INTEGER NOT NULL,
+    UNIQUE (dialogue_id, idempotency_key),
+    FOREIGN KEY (dialogue_id) REFERENCES telostate_dialogues(dialogue_id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS idx_telostate_submissions_dialogue_status
+    ON telostate_submissions (dialogue_id, status, created_at_ms ASC);
+
+CREATE TABLE IF NOT EXISTS telostate_tasks (
+    task_id TEXT PRIMARY KEY,
+    dialogue_id TEXT NOT NULL,
+    parent_task_id TEXT,
+    submission_id TEXT,
+    kind TEXT NOT NULL,
+    actor_id TEXT,
+    phase TEXT NOT NULL,
+    replay_policy TEXT NOT NULL,
+    attempt INTEGER NOT NULL,
+    max_attempts INTEGER NOT NULL,
+    external_session_id TEXT,
+    workspace_commit TEXT,
+    watchdog_deadline_ms INTEGER,
+    intent_json TEXT NOT NULL,
+    outcome_json TEXT,
+    error_code TEXT,
+    created_at_ms INTEGER NOT NULL,
+    updated_at_ms INTEGER NOT NULL,
+    FOREIGN KEY (dialogue_id) REFERENCES telostate_dialogues(dialogue_id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS idx_telostate_tasks_dialogue_phase
+    ON telostate_tasks (dialogue_id, phase, updated_at_ms DESC);
+CREATE INDEX IF NOT EXISTS idx_telostate_tasks_parent
+    ON telostate_tasks (parent_task_id);
+CREATE INDEX IF NOT EXISTS idx_telostate_tasks_phase
+    ON telostate_tasks (phase);
+
+CREATE TABLE IF NOT EXISTS telostate_documents (
+    dialogue_id TEXT NOT NULL,
+    doc_id TEXT NOT NULL,
+    doc_kind TEXT NOT NULL,
+    revision INTEGER NOT NULL,
+    snapshot_json TEXT NOT NULL,
+    updated_at_ms INTEGER NOT NULL,
+    PRIMARY KEY (dialogue_id, doc_id)
+);
+CREATE INDEX IF NOT EXISTS idx_telostate_documents_kind
+    ON telostate_documents (dialogue_id, doc_kind);
+
+CREATE TABLE IF NOT EXISTS telostate_document_deltas (
+    dialogue_id TEXT NOT NULL,
+    doc_id TEXT NOT NULL,
+    revision INTEGER NOT NULL,
+    delta_json TEXT NOT NULL,
+    created_at_ms INTEGER NOT NULL,
+    PRIMARY KEY (dialogue_id, doc_id, revision),
+    FOREIGN KEY (dialogue_id, doc_id) REFERENCES telostate_documents(dialogue_id, doc_id) ON DELETE CASCADE
+);
 "#;
 
+static TMP_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+pub(crate) enum StorageBackend {
+    Disk {
+        entries_dir: PathBuf,
+        blobs_dir: PathBuf,
+    },
+    Memory {
+        blobs: RefCell<BTreeMap<String, Vec<u8>>>,
+        jsonl_logs: RefCell<BTreeMap<String, Vec<String>>>,
+    },
+}
+
 pub struct Store {
-    conn: Connection,
+    pub(crate) conn: Connection,
+    pub(crate) backend: StorageBackend,
 }
 
 impl Store {
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
-        let conn = Connection::open(path)?;
-        Self::init(conn)
+        let db_path = path.as_ref();
+        let parent = db_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        if !parent.exists() {
+            fs::create_dir_all(parent)?;
+        }
+        let entries_dir = parent.join("entries");
+        let blobs_dir = parent.join("blobs");
+        ensure_private_dir(&entries_dir)?;
+        ensure_private_dir(&blobs_dir)?;
+
+        let conn = Connection::open(db_path)?;
+        let mut store = Self::init(
+            conn,
+            StorageBackend::Disk {
+                entries_dir,
+                blobs_dir,
+            },
+        )?;
+        store.reconcile_jsonl_index()?;
+        Ok(store)
+    }
+
+    pub fn open_root(root_dir: impl AsRef<Path>) -> Result<Self> {
+        let root = root_dir.as_ref();
+        ensure_private_dir(root)?;
+        let entries_dir = root.join("entries");
+        let blobs_dir = root.join("blobs");
+        ensure_private_dir(&entries_dir)?;
+        ensure_private_dir(&blobs_dir)?;
+
+        let db_path = root.join("telostate.sqlite3");
+        let conn = Connection::open(db_path)?;
+        let mut store = Self::init(
+            conn,
+            StorageBackend::Disk {
+                entries_dir,
+                blobs_dir,
+            },
+        )?;
+        store.reconcile_jsonl_index()?;
+        Ok(store)
     }
 
     pub fn open_in_memory() -> Result<Self> {
         let conn = Connection::open_in_memory()?;
-        Self::init(conn)
+        Self::init(
+            conn,
+            StorageBackend::Memory {
+                blobs: RefCell::new(BTreeMap::new()),
+                jsonl_logs: RefCell::new(BTreeMap::new()),
+            },
+        )
     }
 
-    fn init(conn: Connection) -> Result<Self> {
+    fn init(conn: Connection, backend: StorageBackend) -> Result<Self> {
         conn.pragma_update(None, "journal_mode", "WAL")?;
-        conn.pragma_update(None, "synchronous", "NORMAL")?;
+        conn.pragma_update(None, "synchronous", "FULL")?;
+        conn.pragma_update(None, "fullfsync", "ON")?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
-        conn.busy_timeout(std::time::Duration::from_millis(5000))?;
+        conn.pragma_update(None, "trusted_schema", "OFF")?;
+        conn.busy_timeout(std::time::Duration::from_millis(8000))?;
         conn.execute_batch(SCHEMA_SQL)?;
-        Ok(Self { conn })
+        Ok(Self { conn, backend })
     }
 
     pub fn with_immediate_tx<T>(
@@ -58,6 +240,18 @@ impl Store {
             .conn
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let out = f(&tx)?;
+        tx.commit()?;
+        Ok(out)
+    }
+
+    pub(crate) fn with_immediate_tx_and_backend<T>(
+        &mut self,
+        f: impl FnOnce(&Transaction<'_>, &StorageBackend) -> Result<T>,
+    ) -> Result<T> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let out = f(&tx, &self.backend)?;
         tx.commit()?;
         Ok(out)
     }
@@ -96,6 +290,220 @@ impl Store {
         }
         Ok(out)
     }
+}
+
+impl StorageBackend {
+    pub(crate) fn put_blob_bytes(&self, bytes: &[u8]) -> Result<String> {
+        let digest = blake3::hash(bytes).to_hex().to_string();
+        match self {
+            StorageBackend::Disk { blobs_dir, .. } => {
+                let prefix_dir = blobs_dir.join(&digest[..2]);
+                ensure_private_dir(&prefix_dir)?;
+                let target = prefix_dir.join(&digest);
+                if target.exists() {
+                    return Ok(digest);
+                }
+                let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+                let tmp_name = format!(".{digest}.{}.{seq}.tmp", std::process::id());
+                let tmp_path = prefix_dir.join(tmp_name);
+                let write_res = (|| -> std::io::Result<()> {
+                    let mut file = OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .open(&tmp_path)?;
+                    file.write_all(bytes)?;
+                    file.sync_data()?;
+                    drop(file);
+                    fs::rename(&tmp_path, &target)?;
+                    Ok(())
+                })();
+                if let Err(err) = write_res {
+                    let _ = fs::remove_file(&tmp_path);
+                    if target.exists() {
+                        return Ok(digest);
+                    }
+                    return Err(TelostateError::Io(err));
+                }
+                Ok(digest)
+            }
+            StorageBackend::Memory { blobs, .. } => {
+                blobs
+                    .borrow_mut()
+                    .entry(digest.clone())
+                    .or_insert_with(|| bytes.to_vec());
+                Ok(digest)
+            }
+        }
+    }
+
+    pub(crate) fn get_blob_bytes(&self, digest: &str) -> Result<Vec<u8>> {
+        validate_blob_digest(digest)?;
+        match self {
+            StorageBackend::Disk { blobs_dir, .. } => {
+                let path = blobs_dir.join(&digest[..2]).join(digest);
+                match fs::read(&path) {
+                    Ok(bytes) => Ok(bytes),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        Err(TelostateError::NotFound(format!("blob {digest}")))
+                    }
+                    Err(e) => Err(TelostateError::Io(e)),
+                }
+            }
+            StorageBackend::Memory { blobs, .. } => blobs
+                .borrow()
+                .get(digest)
+                .cloned()
+                .ok_or_else(|| TelostateError::NotFound(format!("blob {digest}"))),
+        }
+    }
+
+    pub(crate) fn append_jsonl_lines(&self, dialogue_id: &str, lines: &[String]) -> Result<()> {
+        if lines.is_empty() {
+            return Ok(());
+        }
+        let filename = safe_dialogue_filename(dialogue_id);
+        match self {
+            StorageBackend::Disk { entries_dir, .. } => {
+                let path = entries_dir.join(filename);
+                let mut file = OpenOptions::new().create(true).append(true).open(&path)?;
+                for line in lines {
+                    file.write_all(line.as_bytes())?;
+                    file.write_all(b"\n")?;
+                }
+                file.flush()?;
+                file.sync_data()?;
+                Ok(())
+            }
+            StorageBackend::Memory { jsonl_logs, .. } => {
+                let mut logs = jsonl_logs.borrow_mut();
+                let entry = logs.entry(filename).or_default();
+                entry.extend(lines.iter().cloned());
+                Ok(())
+            }
+        }
+    }
+
+    pub(crate) fn remove_jsonl_file(&self, dialogue_id: &str) -> Result<()> {
+        let filename = safe_dialogue_filename(dialogue_id);
+        match self {
+            StorageBackend::Disk { entries_dir, .. } => {
+                let path = entries_dir.join(filename);
+                match fs::remove_file(path) {
+                    Ok(()) => Ok(()),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                    Err(e) => Err(TelostateError::Io(e)),
+                }
+            }
+            StorageBackend::Memory { jsonl_logs, .. } => {
+                jsonl_logs.borrow_mut().remove(&filename);
+                Ok(())
+            }
+        }
+    }
+
+    pub(crate) fn list_jsonl_sources(&self) -> Result<Vec<JsonlSource>> {
+        match self {
+            StorageBackend::Disk { entries_dir, .. } => {
+                let mut paths = Vec::new();
+                if entries_dir.exists() {
+                    for entry in fs::read_dir(entries_dir)? {
+                        let entry = entry?;
+                        let path = entry.path();
+                        if path.is_file()
+                            && path.extension().and_then(|s| s.to_str()) == Some("jsonl")
+                        {
+                            paths.push(path);
+                        }
+                    }
+                }
+                paths.sort();
+                Ok(paths.into_iter().map(JsonlSource::File).collect())
+            }
+            StorageBackend::Memory { jsonl_logs, .. } => {
+                let logs = jsonl_logs.borrow();
+                Ok(logs
+                    .iter()
+                    .map(|(name, lines)| JsonlSource::Memory {
+                        name: name.clone(),
+                        lines: lines.clone(),
+                    })
+                    .collect())
+            }
+        }
+    }
+
+    pub(crate) fn truncate_file(&self, path: &Path, len: u64) -> Result<()> {
+        let file = OpenOptions::new().write(true).open(path)?;
+        file.set_len(len)?;
+        file.sync_data()?;
+        Ok(())
+    }
+}
+
+pub(crate) enum JsonlSource {
+    File(PathBuf),
+    Memory { name: String, lines: Vec<String> },
+}
+
+impl JsonlSource {
+    pub(crate) fn label(&self) -> String {
+        match self {
+            JsonlSource::File(p) => p.display().to_string(),
+            JsonlSource::Memory { name, .. } => name.clone(),
+        }
+    }
+}
+
+pub(crate) fn safe_dialogue_filename(dialogue_id: &str) -> String {
+    let is_simple = !dialogue_id.is_empty()
+        && dialogue_id.len() <= 96
+        && !dialogue_id.contains("--")
+        && dialogue_id
+            .bytes()
+            .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_'));
+    if is_simple {
+        format!("{dialogue_id}.jsonl")
+    } else {
+        let prefix: String = dialogue_id
+            .bytes()
+            .filter_map(|b| match b {
+                b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' => Some(b as char),
+                b'A'..=b'Z' => Some((b + 32) as char),
+                _ => None,
+            })
+            .take(32)
+            .collect();
+        let hash = blake3::hash(dialogue_id.as_bytes()).to_hex();
+        let short = &hash[..16];
+        if prefix.is_empty() {
+            format!("dlg--{short}.jsonl")
+        } else {
+            format!("{prefix}--{short}.jsonl")
+        }
+    }
+}
+
+pub(crate) fn validate_blob_digest(digest: &str) -> Result<()> {
+    if digest.len() != 64
+        || !digest
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        return Err(TelostateError::InvalidArgument(format!(
+            "invalid blob digest: {digest}"
+        )));
+    }
+    Ok(())
+}
+
+fn ensure_private_dir(path: &Path) -> Result<()> {
+    fs::create_dir_all(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
 }
 
 pub(crate) fn read_triad(conn: &Connection, telos_id: &str) -> Result<Option<TriadRecord>> {

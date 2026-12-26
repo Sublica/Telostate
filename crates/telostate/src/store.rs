@@ -454,10 +454,26 @@ impl JsonlSource {
     }
 }
 
+fn is_windows_reserved_stem(id: &str) -> bool {
+    let stem = id
+        .split('.')
+        .next()
+        .unwrap_or(id)
+        .trim_end_matches([' ', '.']);
+    let upper = stem.to_ascii_uppercase();
+    matches!(upper.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || matches!(
+            upper.as_bytes(),
+            [b'C', b'O', b'M', b'1'..=b'9'] | [b'L', b'P', b'T', b'1'..=b'9']
+        )
+}
+
 pub(crate) fn safe_dialogue_filename(dialogue_id: &str) -> String {
     let is_simple = !dialogue_id.is_empty()
         && dialogue_id.len() <= 96
         && !dialogue_id.contains("--")
+        && !dialogue_id.ends_with(['.', ' '])
+        && !is_windows_reserved_stem(dialogue_id)
         && dialogue_id
             .bytes()
             .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_'));
@@ -563,4 +579,67 @@ pub(crate) fn insert_epoch_archive(tx: &Transaction<'_>, arch: &ArchivedEpoch) -
         params![arch.telos_id, arch.epoch, oj, wj, tj],
     )?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{is_windows_reserved_stem, safe_dialogue_filename};
+
+    #[test]
+    fn safe_dialogue_filename_handles_ntfs_illegal_chars_and_reserved_devices() {
+        assert_eq!(safe_dialogue_filename("room-1_ok"), "room-1_ok.jsonl");
+
+        for reserved in [
+            "con",
+            "CON",
+            "prn",
+            "AUX",
+            "nul",
+            "NUL",
+            "com1",
+            "COM9",
+            "lpt1",
+            "LPT9",
+            "con.txt",
+            "NUL.jsonl",
+            "com3.log",
+            "aux ",
+            "prn.",
+        ] {
+            assert!(
+                is_windows_reserved_stem(reserved),
+                "expected reserved DOS device stem for {reserved:?}"
+            );
+            let name = safe_dialogue_filename(reserved);
+            assert!(
+                name.contains("--") && name.ends_with(".jsonl"),
+                "expected hashed fallback for {reserved:?}, got {name:?}"
+            );
+            assert!(!is_windows_reserved_stem(&name));
+        }
+
+        for unsafe_id in [
+            "a:b",
+            "a\\b",
+            "a/b",
+            "a*b?c<d>e|f\"g",
+            "trailing.",
+            "trailing ",
+            "COM1:stream",
+        ] {
+            let name = safe_dialogue_filename(unsafe_id);
+            assert!(name.ends_with(".jsonl"), "bad suffix for {unsafe_id:?}");
+            assert!(
+                !name
+                    .chars()
+                    .any(|c| matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*')),
+                "illegal NTFS char remained for {unsafe_id:?}: {name:?}"
+            );
+        }
+
+        assert!(!is_windows_reserved_stem("console"));
+        assert!(!is_windows_reserved_stem("com10"));
+        assert!(!is_windows_reserved_stem("lpt0"));
+        assert_eq!(safe_dialogue_filename("console"), "console.jsonl");
+    }
 }

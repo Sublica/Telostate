@@ -28,7 +28,9 @@ impl TempDir {
         let id = DIR_COUNTER.fetch_add(1, Ordering::Relaxed);
         let path =
             std::env::temp_dir().join(format!("telostate-test-{tag}-{}-{id}", std::process::id()));
-        let _ = fs::remove_dir_all(&path);
+        if let Err(e) = fs::remove_dir_all(&path) {
+            assert_eq!(e.kind(), std::io::ErrorKind::NotFound);
+        }
         fs::create_dir_all(&path).unwrap();
         Self { path }
     }
@@ -36,7 +38,10 @@ impl TempDir {
 
 impl Drop for TempDir {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
+        if fs::remove_dir_all(&self.path).is_err() {
+            let _stderr_closed =
+                writeln!(std::io::stderr(), "test directory cleanup failed").is_err();
+        }
     }
 }
 
@@ -778,4 +783,57 @@ fn document_optimistic_cas_and_delta_auto_compaction_beyond_64_revisions() {
         store.get_document("", "global-roster"),
         Err(TelostateError::NotFound(_))
     ));
+}
+
+#[cfg(target_pointer_width = "64")]
+#[test]
+fn sqlite_pagination_never_wraps_to_unlimited() {
+    use telostate::dialogue::ListSubmissionsRequest;
+    let store = Store::open_in_memory().unwrap();
+    let limit = Some(usize::MAX);
+    fn rejected<T>(result: telostate::Result<T>) {
+        assert!(matches!(result, Err(TelostateError::InvalidArgument(_))));
+    }
+    rejected(store.list_dialogues(ListDialoguesRequest {
+        limit,
+        ..Default::default()
+    }));
+    rejected(store.list_dialogues(ListDialoguesRequest {
+        offset: limit,
+        ..Default::default()
+    }));
+    rejected(store.list_dialogues(ListDialoguesRequest {
+        offset: limit,
+        limit: Some(1),
+        ..Default::default()
+    }));
+    rejected(store.search_entries(SearchEntriesRequest {
+        query: "example".into(),
+        dialogue_id: None,
+        limit,
+    }));
+    rejected(store.list_submissions(ListSubmissionsRequest {
+        limit,
+        ..Default::default()
+    }));
+    rejected(store.list_tasks(ListTasksRequest {
+        limit,
+        ..Default::default()
+    }));
+    rejected(store.list_documents(ListDocumentsRequest {
+        limit,
+        ..Default::default()
+    }));
+    for limit in [None, Some(0), Some(1), Some(i64::MAX as usize)] {
+        assert!(
+            store
+                .list_dialogues(ListDialoguesRequest {
+                    limit,
+                    offset: Some(0),
+                    ..Default::default()
+                })
+                .unwrap()
+                .is_empty()
+        );
+    }
 }

@@ -318,7 +318,16 @@ impl StorageBackend {
                     Ok(())
                 })();
                 if let Err(err) = write_res {
-                    let _ = fs::remove_file(&tmp_path);
+                    if err.kind() != std::io::ErrorKind::AlreadyExists
+                        && fs::remove_file(&tmp_path)
+                            .is_err_and(|e| e.kind() != std::io::ErrorKind::NotFound)
+                    {
+                        let _stderr_closed = std::io::Write::write_all(
+                            &mut std::io::stderr(),
+                            b"telostate: temporary blob cleanup failed\n",
+                        )
+                        .is_err();
+                    }
                     if target.exists() {
                         return Ok(digest);
                     }

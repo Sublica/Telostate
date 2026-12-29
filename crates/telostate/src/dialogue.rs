@@ -15,6 +15,14 @@ pub const SYSTEM_PAYLOAD_MEDIA_TYPE: &str = "application/json";
 
 const SYSTEM_PAYLOAD_STUB_KEY: &str = "$telostate_blob";
 
+// SQLite interprets a negative LIMIT as unbounded. Keep the explicit
+// LIMIT -1 used for offset-only queries distinct from caller input.
+fn page_value(value: usize) -> Result<i64> {
+    i64::try_from(value).map_err(|_| {
+        TelostateError::InvalidArgument("pagination exceeds SQLite integer range".into())
+    })
+}
+
 static ID_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 pub fn now_unix_ms() -> i64 {
@@ -916,14 +924,14 @@ impl Store {
         if !has_meta_filter {
             if let Some(limit) = req.limit {
                 sql.push_str(" LIMIT ?");
-                args.push(SqlValue::Integer(limit as i64));
+                args.push(SqlValue::Integer(page_value(limit)?));
                 if let Some(offset) = req.offset {
                     sql.push_str(" OFFSET ?");
-                    args.push(SqlValue::Integer(offset as i64));
+                    args.push(SqlValue::Integer(page_value(offset)?));
                 }
             } else if let Some(offset) = req.offset {
                 sql.push_str(" LIMIT -1 OFFSET ?");
-                args.push(SqlValue::Integer(offset as i64));
+                args.push(SqlValue::Integer(page_value(offset)?));
             }
         }
 
@@ -1395,7 +1403,7 @@ impl Store {
         if query.is_empty() {
             return Ok(Vec::new());
         }
-        let limit = req.limit.unwrap_or(20).max(1) as i64;
+        let limit = page_value(req.limit.unwrap_or(20).max(1))?;
 
         let raw_entries = match run_fts_search(&self.conn, query, req.dialogue_id.as_deref(), limit)
         {
@@ -1455,8 +1463,8 @@ impl Store {
                             let db_count: usize = tx.query_row(
                                 "SELECT COUNT(*) FROM telostate_entries WHERE dialogue_id = ?1",
                                 params![dlg_id],
-                                |row| row.get::<_, i64>(0),
-                            )? as usize;
+                                |row| row.get::<_, usize>(0),
+                            )?;
                             db_dlg.revision < file_state.dialogue.revision
                                 || db_count != file_state.entries.len()
                         }
@@ -1615,7 +1623,7 @@ impl Store {
         sql.push_str(" ORDER BY created_at_ms ASC, submission_id ASC");
         if let Some(limit) = req.limit {
             sql.push_str(" LIMIT ?");
-            args.push(SqlValue::Integer(limit as i64));
+            args.push(SqlValue::Integer(page_value(limit)?));
         }
 
         let mut stmt = self.conn.prepare(&sql)?;
@@ -1894,7 +1902,7 @@ impl Store {
         sql.push_str(" ORDER BY created_at_ms ASC, task_id ASC");
         if let Some(limit) = req.limit {
             sql.push_str(" LIMIT ?");
-            args.push(SqlValue::Integer(limit as i64));
+            args.push(SqlValue::Integer(page_value(limit)?));
         }
 
         let mut stmt = self.conn.prepare(&sql)?;
@@ -1911,8 +1919,8 @@ impl Store {
             let suspended_count: usize = tx.query_row(
                 "SELECT COUNT(*) FROM telostate_tasks WHERE phase = 'suspended'",
                 [],
-                |row| row.get::<_, i64>(0),
-            )? as usize;
+                |row| row.get::<_, usize>(0),
+            )?;
 
             let in_flight_tasks = {
                 let mut stmt = tx.prepare(
@@ -2147,7 +2155,7 @@ impl Store {
         sql.push_str(" ORDER BY updated_at_ms DESC, dialogue_id ASC, doc_id ASC");
         if let Some(limit) = req.limit {
             sql.push_str(" LIMIT ?");
-            args.push(SqlValue::Integer(limit as i64));
+            args.push(SqlValue::Integer(page_value(limit)?));
         }
 
         let mut stmt = self.conn.prepare(&sql)?;

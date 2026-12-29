@@ -14,7 +14,7 @@ fn main() -> ExitCode {
     match run() {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
-            let _ = writeln!(io::stderr(), "telostate: {e}");
+            let _stderr_closed = writeln!(io::stderr(), "telostate: {e}").is_err();
             ExitCode::FAILURE
         }
     }

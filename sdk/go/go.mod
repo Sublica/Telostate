@@ -1,3 +1,3 @@
-module github.com/Unka-Malloc/Telostate/sdk/go
+module github.com/Sublica/Telostate/sdk/go
 
 go 1.25.0

@@ -7,7 +7,7 @@ import (
 	"path/filepath"
 	"testing"
 
-	telostate "github.com/Unka-Malloc/Telostate/sdk/go"
+	telostate "github.com/Sublica/Telostate/sdk/go"
 )
 
 func testBinary(t *testing.T) string {

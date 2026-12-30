@@ -46,7 +46,7 @@ Every tracked execution record (`TriadRecord`) holds a `telos_id`, a lifecycle `
   - Triad operations: `describe`, `create_triad`, `get_triad`, `patch_working`, `record_evidence`, `try_close`, `rewind_to_origin`, `advance_epoch`, `export_anchor`, `list_archives`.
   - Dialogue operations: `create_dialogue`, `upsert_dialogue`, `get_dialogue`, `list_dialogues`, `patch_dialogue`, `delete_dialogue`, `append_entry`, `update_entry`, `get_entry`, `list_entries`, `search_entries`, `checkout_leaf`, `fork_dialogue`, `rebuild_index`, `enqueue_submission`, `update_submission`, `get_submission`, `list_submissions`, `begin_task`, `mark_task_in_flight`, `bind_task_session`, `suspend_task`, `wake_task`, `settle_task`, `fail_task`, `cancel_task`, `get_task`, `list_tasks`, `recover_tasks`, `put_document`, `get_document`, `list_documents`, `list_document_deltas`, `delete_document`.
   - Error codes: `invalid_request`, `protocol_mismatch`, `not_found`, `origin_immutable`, `terminal_state`, `evidence_required`, `baseline_regression`, `unsatisfied_conditions`, `revision_conflict`, `invalid_state_transition`, `unsupported_operation`, `invalid_argument`, `storage_error`, `io_error`, `invalid_payload`.
-- **Go SDK (`sdk/go`, module `github.com/Unka-Malloc/Telostate/sdk/go`)**: spawns `telostate serve --root <dir>` or `telostate serve --db <path>` and provides typed helpers for both triad and dialogue operations.
+- **Go SDK (`sdk/go`, module `github.com/Sublica/Telostate/sdk/go`)**: spawns `telostate serve --root <dir>` or `telostate serve --db <path>` and provides typed helpers for both triad and dialogue operations.
 
 ## Scope Boundary
 

@@ -1,4 +1,3 @@
-use crate::TelostateError;
 use crate::custodian::{
     AdvanceEpochRequest, CreateTriadRequest, Custodian, PatchWorkingRequest, RecordEvidenceRequest,
     RewindRequest, TryCloseRequest,
@@ -11,6 +10,7 @@ use crate::dialogue::{
     PutDocumentRequest, SearchEntriesRequest, SettleTaskRequest, SuspendTaskRequest,
     UpdateEntryRequest, UpdateSubmissionStatusRequest, WakeTaskRequest, now_unix_ms,
 };
+use crate::{SchemaSpec, TelostateError};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -122,6 +122,21 @@ struct MessageArgs {
     actor_id: Option<String>,
     #[serde(default)]
     index: Option<bool>,
+}
+
+#[derive(Deserialize)]
+struct SchemaIdArgs {
+    schema_id: String,
+}
+
+#[derive(Deserialize)]
+struct SchemasArgs {
+    specs: Vec<SchemaSpec>,
+}
+
+#[derive(Deserialize)]
+struct BlobArgs {
+    digest: String,
 }
 
 struct OpSpec {
@@ -304,6 +319,67 @@ const OP_SPECS: &[OpSpec] = &[
         ],
         required: &["doc_id", "patch"],
         example: r#"{"op":"merge_document","doc_id":"plan","patch":{"done":true},"expected_revision":1}"#,
+    },
+    OpSpec {
+        op: "register_schema",
+        fields: &[
+            ("schema_id", &["schemaId"]),
+            ("target", &[]),
+            ("validation", &[]),
+            ("indexes", &[]),
+        ],
+        required: &["schema_id", "target"],
+        example: r#"{"op":"register_schema","schema_id":"notes","target":{"entry_kind":"note"},"indexes":[{"field_name":"tag","path":"tags","value_kind":"text"}]}"#,
+    },
+    OpSpec {
+        op: "register_schemas",
+        fields: &[("specs", &[])],
+        required: &["specs"],
+        example: r#"{"op":"register_schemas","specs":[{"schema_id":"notes","target":{"entry_kind":"note"}}]}"#,
+    },
+    OpSpec {
+        op: "get_schema",
+        fields: &[("schema_id", &["schemaId"])],
+        required: &["schema_id"],
+        example: r#"{"op":"get_schema","schema_id":"notes"}"#,
+    },
+    OpSpec {
+        op: "list_schemas",
+        fields: &[],
+        required: &[],
+        example: r#"{"op":"list_schemas"}"#,
+    },
+    OpSpec {
+        op: "unregister_schema",
+        fields: &[("schema_id", &["schemaId"])],
+        required: &["schema_id"],
+        example: r#"{"op":"unregister_schema","schema_id":"notes"}"#,
+    },
+    OpSpec {
+        op: "query_by_schema_field",
+        fields: &[
+            ("schema_id", &["schemaId"]),
+            ("field_name", &["fieldName"]),
+            ("value", &[]),
+            ("dialogue_id", &["dialogueId"]),
+            ("limit", &[]),
+            ("offset", &[]),
+            ("include_payload", &["includePayload"]),
+        ],
+        required: &["schema_id", "field_name", "value"],
+        example: r#"{"op":"query_by_schema_field","schema_id":"notes","field_name":"tag","value":"draft"}"#,
+    },
+    OpSpec {
+        op: "has_blob",
+        fields: &[("digest", &["hash"])],
+        required: &["digest"],
+        example: r#"{"op":"has_blob","digest":"0000000000000000000000000000000000000000000000000000000000000000"}"#,
+    },
+    OpSpec {
+        op: "blobs_dir",
+        fields: &[],
+        required: &[],
+        example: r#"{"op":"blobs_dir"}"#,
     },
     OpSpec {
         op: "message",
@@ -536,6 +612,35 @@ fn dispatch_op_mode(
                 cust.store.list_archives(&args.telos_id)?,
             )?)
         }
+        "register_schema" => {
+            let spec: SchemaSpec = serde_json::from_value(payload)
+                .map_err(|e| TelostateError::InvalidArgument(e.to_string()))?;
+            cust.register_schema(&spec)?;
+            Ok(json!({"registered": true}))
+        }
+        "register_schemas" => {
+            let args: SchemasArgs = serde_json::from_value(payload)
+                .map_err(|e| TelostateError::InvalidArgument(e.to_string()))?;
+            cust.register_schemas(&args.specs)?;
+            Ok(json!({"registered": args.specs.len()}))
+        }
+        "get_schema" => {
+            let args: SchemaIdArgs = serde_json::from_value(payload)?;
+            Ok(serde_json::to_value(cust.get_schema(&args.schema_id)?)?)
+        }
+        "list_schemas" => Ok(serde_json::to_value(cust.list_schemas()?)?),
+        "unregister_schema" => {
+            let args: SchemaIdArgs = serde_json::from_value(payload)?;
+            Ok(json!({"deleted": cust.unregister_schema(&args.schema_id)?}))
+        }
+        "query_by_schema_field" => Ok(serde_json::to_value(
+            cust.query_by_schema_field(serde_json::from_value(payload)?)?,
+        )?),
+        "has_blob" => {
+            let args: BlobArgs = serde_json::from_value(payload)?;
+            Ok(json!({"exists": cust.has_blob(&args.digest)?}))
+        }
+        "blobs_dir" => Ok(json!({"blobs_dir": serde_json::to_value(cust.blobs_dir())?})),
         // Dialogue runtime operations
         "create_dialogue" => {
             let req: CreateDialogueRequest = serde_json::from_value(payload)?;
@@ -779,6 +884,7 @@ fn map_err(err: &TelostateError) -> (&'static str, String) {
             ("unsupported_operation", m.clone())
         }
         TelostateError::InvalidArgument(_) => ("invalid_argument", err.to_string()),
+        TelostateError::SchemaValidation { .. } => ("schema_validation_failed", err.to_string()),
         TelostateError::Storage(_) => ("storage_error", err.to_string()),
         TelostateError::Io(_) => ("io_error", err.to_string()),
         TelostateError::Serialization(_) => ("invalid_payload", err.to_string()),

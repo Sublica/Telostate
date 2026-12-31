@@ -39,13 +39,33 @@ Every tracked execution record (`TriadRecord`) holds a `telos_id`, a lifecycle `
 - File-backed opens automatically run `reconcile_jsonl_index()` to recover any unindexed JSONL records and truncate torn trailing partial lines.
 - All tables are created idempotently with `CREATE TABLE IF NOT EXISTS` and transitions run inside `IMMEDIATE` transactions.
 
+## Runtime schemas
+
+Each `SchemaSpec` binds a unique `schema_id` to one `entry_kind` (matched against `Entry.kind`) or `document_namespace` (matched against `Document.doc_kind`). The host supplies all definitions. `register_schema` takes a spec directly and `register_schemas` accepts an object with a `specs` array. An identical definition is a no-op. Reusing either key replaces conflicting definitions and their projections. Batch order determines the final bindings.
+
+- `PayloadSchema` supports string, integer, number, boolean, object and array types, nullable values, required fields, properties, enums and recursive array items. `additional_properties` accepts true (default), false or a schema for each extra value.
+- Appends and payload updates validate before blob offload and JSONL append. Document writes validate the resulting snapshot, including after a merge. A rejection returns `schema_validation_failed` with the schema ID, target and JSON path. Invalid definitions return `invalid_argument`. Unregistered targets accept arbitrary JSON.
+- Each index declares a field name, path and scalar kind (`text`, `int` or `bool`). Paths accept JSON Pointer escapes (`/a~1b/~0key`), dot notation (`$.owner.id`), numeric array indices and array wildcards (`items.*.name` or `items[].name`). A terminal array yields one row per distinct matching scalar. Integer projections use signed 64-bit values. Boolean projections store true/false text and 1/0. Text has no integer value.
+- `query_by_schema_field` matches the typed value and orders by dialogue ID and target ID before applying offset and limit. Omitting `dialogue_id` searches all dialogues. An empty string selects store-wide documents. `include_payload` loads the current entry payload or document snapshot. Updates, forks and deletions maintain projections in the same SQLite transaction as the record.
+
+### Index recovery
+
+The registry lives in `telostate_schemas`. Registration backfills `schema_projections` from matching historical records without retroactive validation. A disk store mirrors the complete list to a synced temporary file beside the database and renames it to `schemas.json` before committing. Removing the last schema removes the file. Mirror write failures abort the transaction. SQLite and the filesystem have separate crash boundaries.
+
+On reconciliation or a full rebuild, an empty registry is restored from `schemas.json` before replay. Rebuilt entries are indexed from their full payloads, including JSON retrieved from `system_payload` blobs. Existing SQLite documents are reindexed from their snapshots. Keep a database backup for documents and other SQLite-only state. JSONL and blobs recover the transcript after database loss.
+
+### Shared content storage
+
+`BlobPool` hashes the original bytes with BLAKE3 while streaming 64 KiB chunks to `blobs/tmp/`. It syncs and closes the file, then moves it to `blobs/<first two hex digits>/<64 lowercase hex digits>` or discards the duplicate. The pool and staging directories have Unix mode `0700`. All disk handles sharing the directory use the same content addresses. An in-memory store supports blob reads, writes and existence checks and has no filesystem paths.
+
 ## Protocol & Binaries
 
 - **CLI (`crates/telostate/src/bin/telostate.rs`)**: supports `--root <dir>` and `--db <sqlite-path>` across `serve`, `create`, `patch`, `evidence`, `close`, `rewind`, `advance-epoch`, and `anchor`.
 - **Wire protocol (`telostate.runtime.v1`, `crates/telostate/src/protocol.rs`)**: NDJSON request/response envelopes on stdin/stdout when running `telostate serve`.
   - Triad operations: `describe`, `create_triad`, `get_triad`, `patch_working`, `record_evidence`, `try_close`, `rewind_to_origin`, `advance_epoch`, `export_anchor`, `list_archives`.
-  - Dialogue operations: `create_dialogue`, `upsert_dialogue`, `get_dialogue`, `list_dialogues`, `patch_dialogue`, `delete_dialogue`, `append_entry`, `update_entry`, `get_entry`, `list_entries`, `search_entries`, `checkout_leaf`, `fork_dialogue`, `rebuild_index`, `enqueue_submission`, `update_submission`, `get_submission`, `list_submissions`, `begin_task`, `mark_task_in_flight`, `bind_task_session`, `suspend_task`, `wake_task`, `settle_task`, `fail_task`, `cancel_task`, `get_task`, `list_tasks`, `recover_tasks`, `put_document`, `get_document`, `list_documents`, `list_document_deltas`, `delete_document`.
-  - Error codes: `invalid_request`, `protocol_mismatch`, `not_found`, `origin_immutable`, `terminal_state`, `evidence_required`, `baseline_regression`, `unsatisfied_conditions`, `revision_conflict`, `invalid_state_transition`, `unsupported_operation`, `invalid_argument`, `storage_error`, `io_error`, `invalid_payload`.
+  - Dialogue operations: `create_dialogue`, `upsert_dialogue`, `get_dialogue`, `list_dialogues`, `patch_dialogue`, `delete_dialogue`, `append_entry`, `update_entry`, `get_entry`, `list_entries`, `search_entries`, `checkout_leaf`, `fork_dialogue`, `rebuild_index`, `enqueue_submission`, `update_submission`, `get_submission`, `list_submissions`, `begin_task`, `mark_task_in_flight`, `bind_task_session`, `suspend_task`, `wake_task`, `settle_task`, `fail_task`, `cancel_task`, `get_task`, `list_tasks`, `recover_tasks`, `put_document`, `merge_document`, `get_document`, `list_documents`, `list_document_deltas`, `delete_document`.
+  - Schema and blob operations include `register_schema`, `register_schemas`, `get_schema`, `list_schemas`, `unregister_schema`, `query_by_schema_field`, `has_blob` and `blobs_dir`.
+  - Error codes: `schema_validation_failed`, `invalid_request`, `protocol_mismatch`, `not_found`, `origin_immutable`, `terminal_state`, `evidence_required`, `baseline_regression`, `unsatisfied_conditions`, `revision_conflict`, `invalid_state_transition`, `unsupported_operation`, `invalid_argument`, `storage_error`, `io_error`, `invalid_payload`.
 - **Go SDK (`sdk/go`, module `github.com/Sublica/Telostate/sdk/go`)**: spawns `telostate serve --root <dir>` or `telostate serve --db <path>` and provides typed helpers for both triad and dialogue operations.
 
 ## Scope Boundary

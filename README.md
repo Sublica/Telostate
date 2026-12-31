@@ -20,6 +20,24 @@ A host-agnostic Rust state engine and Go SDK that persists both goal-closure sta
 4. **`Task`** (`telostate_tasks`) — effect-sandwich checkpointing (`Pending | InFlight | Suspended | Settled | InDoubt | Failed | Cancelled`), 0-cost suspension/wakeup, external session binding, and atomic boot crash recovery (`recover_tasks_on_boot`).
 5. **`Document`** (`telostate_documents`, `telostate_document_deltas`) — mutable JSON state projections (per-dialogue or store-wide with `dialogue_id = ""`), optimistic CAS revisions, and auto-compacted delta logs (retaining the latest 64 revisions per document).
 
+### 3. Runtime schemas and indexed lookups
+
+In 0.3.0, a host can register a `SchemaSpec` for an entry kind or document namespace. Other kinds and namespaces accept arbitrary JSON. Registration indexes existing records. New writes validate the complete payload or merged snapshot before persistence.
+
+For example, send these lines to `telostate serve --root <dir>`. The final request returns the matching document and its snapshot.
+
+```jsonl
+{"protocol":"telostate.runtime.v1","id":1,"op":"register_schema","payload":{"schema_id":"notes","target":{"document_namespace":"note"},"validation":{"type":"object","required":["tags"],"properties":{"tags":{"type":"array","items":{"type":"string"}}}},"indexes":[{"field_name":"tag","path":"tags","value_kind":"text"}]}}
+{"protocol":"telostate.runtime.v1","id":2,"op":"put_document","payload":{"doc_id":"n1","doc_kind":"note","snapshot":{"tags":["draft","review"]}}}
+{"protocol":"telostate.runtime.v1","id":3,"op":"query_by_schema_field","payload":{"schema_id":"notes","field_name":"tag","value":"draft","include_payload":true}}
+```
+
+Rust exposes the registry and queries on both `Store` and `Custodian`. The Go client provides `RegisterSchema`, `RegisterSchemas`, `GetSchema`, `ListSchemas`, `UnregisterSchema` and `QueryBySchemaField`. Use `TextValue`, `IntValue` or `BoolValue` for Go queries.
+
+### 4. Shared BlobPool
+
+Pass the directory returned by a disk store’s `blobs_dir()` to `BlobPool::open` to share content across engines. The pool accepts bytes or a streaming reader and returns a `StoredBlob` with a lowercase BLAKE3 digest and byte count. Identical bytes share one file regardless of media type. Use `open_reader` to stream data back or `get_bytes` to load it. The Go client exposes `BlobsDir` and `HasBlob`.
+
 ## Run
 
 ```sh

@@ -3,6 +3,7 @@ package telostate
 import (
 	"context"
 	"encoding/json"
+	"errors"
 )
 
 type Dialogue struct {
@@ -478,12 +479,12 @@ type ListSubmissionsRequest struct {
 }
 
 type MergeDocumentRequest struct {
-	DialogueID       string `json:"dialogue_id,omitempty"`
-	DocID            string `json:"doc_id"`
-	Patch            any    `json:"patch"`
+	DialogueID       string  `json:"dialogue_id,omitempty"`
+	DocID            string  `json:"doc_id"`
+	Patch            any     `json:"patch"`
 	ExpectedRevision *uint64 `json:"expected_revision,omitempty"`
-	DocKind          string `json:"doc_kind,omitempty"`
-	UpdatedAtMS      *int64 `json:"updated_at_ms,omitempty"`
+	DocKind          string  `json:"doc_kind,omitempty"`
+	UpdatedAtMS      *int64  `json:"updated_at_ms,omitempty"`
 }
 
 func (c *Client) UpsertDialogue(ctx context.Context, req CreateDialogueRequest) (Dialogue, error) {
@@ -545,4 +546,175 @@ func (c *Client) MergeDocument(ctx context.Context, req MergeDocumentRequest) (D
 	var out Document
 	err := c.call(ctx, "merge_document", req, &out)
 	return out, err
+}
+
+// SchemaTarget selects exactly one entry kind or document namespace.
+type SchemaTarget struct {
+	EntryKind         string `json:"entry_kind,omitempty"`
+	DocumentNamespace string `json:"document_namespace,omitempty"`
+}
+
+type SchemaValueType string
+
+const (
+	SchemaString  SchemaValueType = "string"
+	SchemaInteger SchemaValueType = "integer"
+	SchemaNumber  SchemaValueType = "number"
+	SchemaBoolean SchemaValueType = "boolean"
+	SchemaArray   SchemaValueType = "array"
+	SchemaObject  SchemaValueType = "object"
+)
+
+// The zero policy allows extra properties. Set Deny or supply their Schema.
+type AdditionalPropertiesPolicy struct {
+	Deny   bool
+	Schema *PayloadSchema
+}
+
+func (p AdditionalPropertiesPolicy) MarshalJSON() ([]byte, error) {
+	if p.Schema != nil {
+		if p.Deny {
+			return nil, errors.New("additional properties cannot be both denied and typed")
+		}
+		return json.Marshal(p.Schema)
+	}
+	return json.Marshal(!p.Deny)
+}
+
+func (p *AdditionalPropertiesPolicy) UnmarshalJSON(data []byte) error {
+	switch string(data) {
+	case "true", "false":
+		*p = AdditionalPropertiesPolicy{Deny: string(data) == "false"}
+	case "null":
+		return errors.New("additional_properties requires a boolean or schema")
+	default:
+		var schema PayloadSchema
+		if err := json.Unmarshal(data, &schema); err != nil {
+			return err
+		}
+		*p = AdditionalPropertiesPolicy{Schema: &schema}
+	}
+	return nil
+}
+
+type PayloadSchema struct {
+	Type                 SchemaValueType            `json:"type,omitempty"`
+	Nullable             bool                       `json:"nullable,omitempty"`
+	Required             []string                   `json:"required,omitempty"`
+	Properties           map[string]PayloadSchema   `json:"properties,omitempty"`
+	AdditionalProperties AdditionalPropertiesPolicy `json:"additional_properties"`
+	Enum                 []json.RawMessage          `json:"enum,omitzero"`
+	Items                *PayloadSchema             `json:"items,omitempty"`
+}
+
+type IndexValueKind string
+
+const (
+	IndexText IndexValueKind = "text"
+	IndexInt  IndexValueKind = "int"
+	IndexBool IndexValueKind = "bool"
+)
+
+type IndexFieldSpec struct {
+	FieldName string         `json:"field_name"`
+	Path      string         `json:"path"`
+	ValueKind IndexValueKind `json:"value_kind"`
+}
+
+type SchemaSpec struct {
+	SchemaID   string           `json:"schema_id"`
+	Target     SchemaTarget     `json:"target"`
+	Validation PayloadSchema    `json:"validation"`
+	Indexes    []IndexFieldSpec `json:"indexes,omitempty"`
+}
+
+// SchemaScalarValue preserves the distinction between text, integer and boolean lookups.
+type SchemaScalarValue interface{ schemaScalar() }
+type TextValue string
+type IntValue int64
+type BoolValue bool
+
+func (TextValue) schemaScalar() {}
+func (IntValue) schemaScalar()  {}
+func (BoolValue) schemaScalar() {}
+
+type QueryBySchemaFieldRequest struct {
+	SchemaID       string            `json:"schema_id"`
+	FieldName      string            `json:"field_name"`
+	Value          SchemaScalarValue `json:"value"`
+	DialogueID     *string           `json:"dialogue_id,omitempty"`
+	Limit          *uint64           `json:"limit,omitempty"`
+	Offset         uint64            `json:"offset,omitempty"`
+	IncludePayload bool              `json:"include_payload,omitempty"`
+}
+
+type ProjectedTargetKind string
+
+const (
+	ProjectedEntry    ProjectedTargetKind = "entry"
+	ProjectedDocument ProjectedTargetKind = "document"
+)
+
+type SchemaProjectionMatch struct {
+	TargetKind ProjectedTargetKind `json:"target_kind"`
+	TargetID   string              `json:"target_id"`
+	DialogueID string              `json:"dialogue_id"`
+	SchemaID   string              `json:"schema_id"`
+	FieldName  string              `json:"field_name"`
+	ValText    string              `json:"val_text"`
+	ValInt     *int64              `json:"val_int,omitempty"`
+	Payload    json.RawMessage     `json:"payload,omitempty"`
+}
+
+func (c *Client) RegisterSchema(ctx context.Context, spec SchemaSpec) error {
+	return c.call(ctx, "register_schema", spec, nil)
+}
+
+func (c *Client) RegisterSchemas(ctx context.Context, specs []SchemaSpec) error {
+	if specs == nil {
+		specs = []SchemaSpec{}
+	}
+	return c.call(ctx, "register_schemas", map[string][]SchemaSpec{"specs": specs}, nil)
+}
+
+func (c *Client) GetSchema(ctx context.Context, id string) (SchemaSpec, error) {
+	var out SchemaSpec
+	err := c.call(ctx, "get_schema", map[string]string{"schema_id": id}, &out)
+	return out, err
+}
+
+func (c *Client) ListSchemas(ctx context.Context) ([]SchemaSpec, error) {
+	var out []SchemaSpec
+	err := c.call(ctx, "list_schemas", struct{}{}, &out)
+	return out, err
+}
+
+func (c *Client) UnregisterSchema(ctx context.Context, id string) (bool, error) {
+	var out struct {
+		Deleted bool `json:"deleted"`
+	}
+	err := c.call(ctx, "unregister_schema", map[string]string{"schema_id": id}, &out)
+	return out.Deleted, err
+}
+
+func (c *Client) QueryBySchemaField(ctx context.Context, req QueryBySchemaFieldRequest) ([]SchemaProjectionMatch, error) {
+	var out []SchemaProjectionMatch
+	err := c.call(ctx, "query_by_schema_field", req, &out)
+	return out, err
+}
+
+func (c *Client) HasBlob(ctx context.Context, digest string) (bool, error) {
+	var out struct {
+		Exists bool `json:"exists"`
+	}
+	err := c.call(ctx, "has_blob", map[string]string{"digest": digest}, &out)
+	return out.Exists, err
+}
+
+func (c *Client) BlobsDir(ctx context.Context) (string, error) {
+	var out struct {
+		BlobsDir string `json:"blobs_dir"`
+	}
+	err := c.call(ctx, "blobs_dir", struct{}{}, &out)
+	return out.BlobsDir, err
 }

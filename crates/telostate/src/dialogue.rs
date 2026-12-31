@@ -1,3 +1,4 @@
+use crate::schema::{self, SchemaSpec, SchemaTarget};
 use crate::store::{JsonlSource, StorageBackend, Store};
 use crate::{Result, TelostateError};
 use rusqlite::{Connection, OptionalExtension, Transaction, params, types::Value as SqlValue};
@@ -17,7 +18,7 @@ const SYSTEM_PAYLOAD_STUB_KEY: &str = "$telostate_blob";
 
 // SQLite interprets a negative LIMIT as unbounded. Keep the explicit
 // LIMIT -1 used for offset-only queries distinct from caller input.
-fn page_value(value: usize) -> Result<i64> {
+pub(crate) fn page_value(value: usize) -> Result<i64> {
     i64::try_from(value).map_err(|_| {
         TelostateError::InvalidArgument("pagination exceeds SQLite integer range".into())
     })
@@ -66,7 +67,13 @@ where
     Deserialize::deserialize(deserializer).map(Some)
 }
 
-fn require_non_empty(field: &str, value: &str) -> Result<()> {
+fn present_payload<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Option<Value>, D::Error> {
+    Value::deserialize(deserializer).map(Some)
+}
+
+pub(crate) fn require_non_empty(field: &str, value: &str) -> Result<()> {
     if value.trim().is_empty() {
         return Err(TelostateError::InvalidArgument(format!(
             "{field} must not be empty"
@@ -295,7 +302,11 @@ pub struct UpdateEntryRequest {
     pub finalized: Option<bool>,
     #[serde(default, alias = "searchText")]
     pub search_text: Option<String>,
-    #[serde(default)]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present_payload"
+    )]
     pub payload: Option<Value>,
     #[serde(default)]
     pub blobs: Option<Vec<BlobRef>>,
@@ -767,7 +778,11 @@ enum JsonlRecord {
         finalized: Option<bool>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         search_text: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "present_payload"
+        )]
         payload: Option<Value>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         blobs: Option<Vec<BlobRef>>,
@@ -792,11 +807,19 @@ impl Store {
     // ------------------------------------------------------------------------
 
     pub fn put_blob(&self, bytes: &[u8], media_type: &str) -> Result<BlobRef> {
+        self.put_blob_reader(bytes, media_type)
+    }
+
+    pub fn put_blob_reader<R: std::io::Read>(
+        &self,
+        reader: R,
+        media_type: &str,
+    ) -> Result<BlobRef> {
         require_non_empty("media_type", media_type)?;
-        let digest = self.backend.put_blob_bytes(bytes)?;
+        let blob = self.backend.put_blob_reader(reader)?;
         Ok(BlobRef {
-            digest,
-            size_bytes: bytes.len() as u64,
+            digest: blob.digest,
+            size_bytes: blob.size_bytes,
             media_type: media_type.to_string(),
             role: None,
         })
@@ -1022,6 +1045,10 @@ impl Store {
         require_non_empty("dialogue_id", dialogue_id)?;
         self.with_immediate_tx_and_backend(|tx, backend| {
             tx.execute(
+                "DELETE FROM schema_projections WHERE dialogue_id = ?1",
+                [dialogue_id],
+            )?;
+            tx.execute(
                 "DELETE FROM telostate_entries_fts WHERE dialogue_id = ?1",
                 params![dialogue_id],
             )?;
@@ -1084,6 +1111,14 @@ impl Store {
                 |row| row.get(0),
             )?;
 
+            schema::validate_and_project(
+                tx,
+                "entry",
+                &req.kind,
+                &req.dialogue_id,
+                &entry_id,
+                &raw_payload,
+            )?;
             let (stored_payload, stored_blobs) =
                 prepare_payload_for_storage(backend, &raw_payload, req.blobs)?;
 
@@ -1158,6 +1193,14 @@ impl Store {
             let mut patched_payload = None;
             let mut patched_blobs = None;
             if let Some(new_payload) = req.payload {
+                schema::validate_and_project(
+                    tx,
+                    "entry",
+                    &entry.kind,
+                    &entry.dialogue_id,
+                    &entry.entry_id,
+                    &new_payload,
+                )?;
                 let base_blobs = req.blobs.unwrap_or_else(|| entry.blobs.clone());
                 let (stored_payload, stored_blobs) =
                     prepare_payload_for_storage(backend, &new_payload, base_blobs)?;
@@ -1347,7 +1390,8 @@ impl Store {
             let mut id_map: BTreeMap<String, String> = BTreeMap::new();
             let mut copied = Vec::with_capacity(ancestry.len());
             for (idx, old_entry) in ancestry.into_iter().enumerate() {
-                let seq = (idx as u64) + 1;
+                let seq = u64::try_from(idx + 1)
+                    .map_err(|_| TelostateError::InvalidArgument("lineage too long".into()))?;
                 let new_entry_id = format!("{new_dialogue_id}:{seq}");
                 let new_parent = old_entry
                     .parent_id
@@ -1381,6 +1425,7 @@ impl Store {
                     dialogue_revision: new_dlg.revision,
                     advance_active_leaf: true,
                 })?);
+                project_stored_entry(tx, backend, &new_entry)?;
                 copied.push(new_entry);
             }
 
@@ -1446,7 +1491,11 @@ impl Store {
             }
         }
 
-        self.with_immediate_tx(|tx| {
+        self.with_immediate_tx_and_backend(|tx, backend| {
+            let restored = schema::restore_schemas(tx, backend)?;
+            if restored || full_rebuild {
+                tx.execute("DELETE FROM schema_projections", [])?;
+            }
             if full_rebuild {
                 tx.execute("DELETE FROM telostate_entries_fts", [])?;
                 tx.execute("DELETE FROM telostate_entries", [])?;
@@ -1476,6 +1525,9 @@ impl Store {
                 }
 
                 upsert_dialogue_row(tx, &file_state.dialogue)?;
+                if !restored && !full_rebuild {
+                    tx.execute("DELETE FROM schema_projections WHERE target_kind = 'entry' AND dialogue_id = ?1", [dlg_id])?;
+                }
                 tx.execute(
                     "DELETE FROM telostate_entries_fts WHERE dialogue_id = ?1",
                     params![dlg_id],
@@ -1490,12 +1542,23 @@ impl Store {
                 for entry in ordered {
                     insert_entry_row(tx, entry)?;
                     upsert_entry_fts(tx, entry)?;
+                    if !restored {
+                        project_stored_entry(tx, backend, entry)?;
+                    }
                     report.entries_rebuilt += 1;
                 }
                 report.dialogues_rebuilt += 1;
                 report.patches_applied += file_state.patches_applied;
             }
 
+            for spec in schema::read_specs(tx)? {
+                if restored || matches!(spec.target, SchemaTarget::DocumentNamespace(_)) {
+                    if !restored && !full_rebuild {
+                        tx.execute("DELETE FROM schema_projections WHERE schema_id = ?1", [&spec.schema_id])?;
+                    }
+                    backfill_schema(tx, backend, &spec)?;
+                }
+            }
             Ok(report)
         })
     }
@@ -2005,47 +2068,7 @@ impl Store {
                 snapshot: req.snapshot,
                 updated_at_ms: now,
             };
-            let snapshot_json = serde_json::to_string(&doc.snapshot)?;
-            tx.execute(
-                "INSERT INTO telostate_documents (
-                    dialogue_id, doc_id, doc_kind, revision, snapshot_json, updated_at_ms
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-                 ON CONFLICT(dialogue_id, doc_id) DO UPDATE SET
-                    doc_kind = excluded.doc_kind,
-                    revision = excluded.revision,
-                    snapshot_json = excluded.snapshot_json,
-                    updated_at_ms = excluded.updated_at_ms",
-                params![
-                    doc.dialogue_id,
-                    doc.doc_id,
-                    doc.doc_kind,
-                    doc.revision,
-                    snapshot_json,
-                    doc.updated_at_ms,
-                ],
-            )?;
-
-            if let Some(delta_val) = req.delta {
-                let delta_json = serde_json::to_string(&delta_val)?;
-                tx.execute(
-                    "INSERT OR REPLACE INTO telostate_document_deltas (
-                        dialogue_id, doc_id, revision, delta_json, created_at_ms
-                     ) VALUES (?1, ?2, ?3, ?4, ?5)",
-                    params![doc.dialogue_id, doc.doc_id, doc.revision, delta_json, now,],
-                )?;
-                tx.execute(
-                    "DELETE FROM telostate_document_deltas
-                     WHERE dialogue_id = ?1 AND doc_id = ?2
-                       AND revision NOT IN (
-                           SELECT revision FROM telostate_document_deltas
-                           WHERE dialogue_id = ?1 AND doc_id = ?2
-                           ORDER BY revision DESC
-                           LIMIT ?3
-                       )",
-                    params![doc.dialogue_id, doc.doc_id, DOCUMENT_DELTA_RETENTION as i64],
-                )?;
-            }
-
+            write_document(tx, &doc, req.delta.as_ref())?;
             Ok(doc)
         })
     }
@@ -2092,43 +2115,7 @@ impl Store {
                 snapshot,
                 updated_at_ms: now,
             };
-            let snapshot_json = serde_json::to_string(&doc.snapshot)?;
-            tx.execute(
-                "INSERT INTO telostate_documents (
-                    dialogue_id, doc_id, doc_kind, revision, snapshot_json, updated_at_ms
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-                 ON CONFLICT(dialogue_id, doc_id) DO UPDATE SET
-                    doc_kind = excluded.doc_kind,
-                    revision = excluded.revision,
-                    snapshot_json = excluded.snapshot_json,
-                    updated_at_ms = excluded.updated_at_ms",
-                params![
-                    doc.dialogue_id,
-                    doc.doc_id,
-                    doc.doc_kind,
-                    doc.revision,
-                    snapshot_json,
-                    doc.updated_at_ms,
-                ],
-            )?;
-            let delta_json = serde_json::to_string(&patch)?;
-            tx.execute(
-                "INSERT OR REPLACE INTO telostate_document_deltas (
-                    dialogue_id, doc_id, revision, delta_json, created_at_ms
-                 ) VALUES (?1, ?2, ?3, ?4, ?5)",
-                params![doc.dialogue_id, doc.doc_id, doc.revision, delta_json, now],
-            )?;
-            tx.execute(
-                "DELETE FROM telostate_document_deltas
-                 WHERE dialogue_id = ?1 AND doc_id = ?2
-                   AND revision NOT IN (
-                       SELECT revision FROM telostate_document_deltas
-                       WHERE dialogue_id = ?1 AND doc_id = ?2
-                       ORDER BY revision DESC
-                       LIMIT ?3
-                   )",
-                params![doc.dialogue_id, doc.doc_id, DOCUMENT_DELTA_RETENTION as i64],
-            )?;
+            write_document(tx, &doc, Some(&patch))?;
             Ok(doc)
         })
     }
@@ -2205,6 +2192,7 @@ impl Store {
     pub fn delete_document(&mut self, dialogue_id: &str, doc_id: &str) -> Result<bool> {
         require_non_empty("doc_id", doc_id)?;
         self.with_immediate_tx(|tx| {
+            schema::clear_target(tx, "document", dialogue_id, doc_id)?;
             let deleted = tx.execute(
                 "DELETE FROM telostate_documents WHERE dialogue_id = ?1 AND doc_id = ?2",
                 params![dialogue_id, doc_id],
@@ -2218,17 +2206,128 @@ impl Store {
 // Internal Helpers
 // ============================================================================
 
+fn write_document(tx: &Transaction<'_>, doc: &Document, delta: Option<&Value>) -> Result<()> {
+    require_non_empty("doc_kind", &doc.doc_kind)?;
+    schema::validate_and_project(
+        tx,
+        "document",
+        &doc.doc_kind,
+        &doc.dialogue_id,
+        &doc.doc_id,
+        &doc.snapshot,
+    )?;
+    let snapshot_json = serde_json::to_string(&doc.snapshot)?;
+    tx.execute(
+        "INSERT INTO telostate_documents (
+                    dialogue_id, doc_id, doc_kind, revision, snapshot_json, updated_at_ms
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                 ON CONFLICT(dialogue_id, doc_id) DO UPDATE SET
+                    doc_kind = excluded.doc_kind,
+                    revision = excluded.revision,
+                    snapshot_json = excluded.snapshot_json,
+                    updated_at_ms = excluded.updated_at_ms",
+        params![
+            doc.dialogue_id,
+            doc.doc_id,
+            doc.doc_kind,
+            doc.revision,
+            snapshot_json,
+            doc.updated_at_ms,
+        ],
+    )?;
+
+    if let Some(delta_val) = delta {
+        let delta_json = serde_json::to_string(delta_val)?;
+        tx.execute(
+            "INSERT OR REPLACE INTO telostate_document_deltas (
+                        dialogue_id, doc_id, revision, delta_json, created_at_ms
+                     ) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                doc.dialogue_id,
+                doc.doc_id,
+                doc.revision,
+                delta_json,
+                doc.updated_at_ms,
+            ],
+        )?;
+        tx.execute(
+            "DELETE FROM telostate_document_deltas
+                     WHERE dialogue_id = ?1 AND doc_id = ?2
+                       AND revision NOT IN (
+                           SELECT revision FROM telostate_document_deltas
+                           WHERE dialogue_id = ?1 AND doc_id = ?2
+                           ORDER BY revision DESC
+                           LIMIT ?3
+                       )",
+            params![doc.dialogue_id, doc.doc_id, DOCUMENT_DELTA_RETENTION],
+        )?;
+    }
+
+    Ok(())
+}
+
+fn project_stored_entry(
+    tx: &Transaction<'_>,
+    backend: &StorageBackend,
+    entry: &Entry,
+) -> Result<()> {
+    if let Some(spec) = schema::active_schema(tx, "entry", &entry.kind)?
+        && !spec.indexes.is_empty()
+    {
+        let hydrated = rehydrate_entry(backend, entry.clone())?;
+        spec.project(tx, &entry.dialogue_id, &entry.entry_id, &hydrated.payload)?;
+    }
+    Ok(())
+}
+
+// Historical records may predate validation. Index matching values without rewriting history.
+pub(crate) fn backfill_schema(
+    tx: &Transaction<'_>,
+    backend: &StorageBackend,
+    spec: &SchemaSpec,
+) -> Result<()> {
+    if spec.indexes.is_empty() {
+        return Ok(());
+    }
+    match &spec.target {
+        SchemaTarget::EntryKind(kind) => {
+            let mut stmt = tx.prepare(
+                "SELECT entry_id, dialogue_id, seq, parent_id, kind, actor_id,
+                    causation_id, correlation_id, workspace_commit, finalized,
+                    created_at_ms, search_text, payload_json, blobs_json
+                 FROM telostate_entries WHERE kind = ?1",
+            )?;
+            for row in stmt.query_map([kind], row_to_entry_raw)? {
+                let entry = rehydrate_entry(backend, parse_entry_raw(row?)?)?;
+                spec.project(tx, &entry.dialogue_id, &entry.entry_id, &entry.payload)?;
+            }
+        }
+        SchemaTarget::DocumentNamespace(name) => {
+            let mut stmt = tx.prepare("SELECT dialogue_id, doc_id, snapshot_json FROM telostate_documents WHERE doc_kind = ?1")?;
+            let mut rows = stmt.query([name])?;
+            while let Some(row) = rows.next()? {
+                let snapshot = serde_json::from_str(&row.get::<_, String>(2)?)?;
+                spec.project(
+                    tx,
+                    &row.get::<_, String>(0)?,
+                    &row.get::<_, String>(1)?,
+                    &snapshot,
+                )?;
+            }
+        }
+    }
+    Ok(())
+}
+
 fn merge_json_object(target: &mut Value, patch: Value) -> Result<()> {
     let Value::Object(patch_map) = patch else {
         return Err(TelostateError::InvalidArgument(
             "meta patch must be a JSON object".into(),
         ));
     };
-    if !target.is_object() {
-        *target = Value::Object(Map::new());
-    }
-    let Value::Object(target_map) = target else {
-        unreachable!();
+    let mut target_map = match target.take() {
+        Value::Object(map) => map,
+        _ => Map::new(),
     };
     for (k, v) in patch_map {
         if v.is_null() {
@@ -2237,6 +2336,7 @@ fn merge_json_object(target: &mut Value, patch: Value) -> Result<()> {
             target_map.insert(k, v);
         }
     }
+    *target = Value::Object(target_map);
     Ok(())
 }
 
@@ -2258,21 +2358,14 @@ fn prepare_payload_for_storage(
         .collect();
     let encoded = serde_json::to_vec(payload)?;
     if encoded.len() > INLINE_PAYLOAD_LIMIT {
-        let digest = backend.put_blob_bytes(&encoded)?;
+        let blob = backend.put_blob_reader(encoded.as_slice())?;
         let blob_ref = BlobRef {
-            digest,
-            size_bytes: encoded.len() as u64,
+            digest: blob.digest,
+            size_bytes: blob.size_bytes,
             media_type: SYSTEM_PAYLOAD_MEDIA_TYPE.to_string(),
             role: Some(SYSTEM_PAYLOAD_ROLE.to_string()),
         };
-        let stub = json!({
-            SYSTEM_PAYLOAD_STUB_KEY: {
-                "digest": blob_ref.digest,
-                "size_bytes": blob_ref.size_bytes,
-                "media_type": blob_ref.media_type,
-                "role": SYSTEM_PAYLOAD_ROLE,
-            }
-        });
+        let stub = json!({ SYSTEM_PAYLOAD_STUB_KEY: blob_ref });
         cleaned.push(blob_ref);
         Ok((stub, cleaned))
     } else {
@@ -2281,20 +2374,16 @@ fn prepare_payload_for_storage(
 }
 
 fn rehydrate_entry(backend: &StorageBackend, mut entry: Entry) -> Result<Entry> {
-    if let Some(digest) = extract_system_payload_digest(&entry.payload) {
-        let bytes = backend.get_blob_bytes(&digest)?;
+    // An inline JSON object may use the same key. Only the store can assign this role.
+    if let Some(blob) = entry
+        .blobs
+        .iter()
+        .find(|b| b.role.as_deref() == Some(SYSTEM_PAYLOAD_ROLE))
+    {
+        let bytes = backend.get_blob_bytes(&blob.digest)?;
         entry.payload = serde_json::from_slice(&bytes)?;
     }
     Ok(entry)
-}
-
-fn extract_system_payload_digest(payload: &Value) -> Option<String> {
-    let obj = payload.as_object()?;
-    if obj.len() != 1 {
-        return None;
-    }
-    let stub = obj.get(SYSTEM_PAYLOAD_STUB_KEY)?.as_object()?;
-    stub.get("digest")?.as_str().map(ToString::to_string)
 }
 
 fn verify_entry_in_dialogue(conn: &Connection, dialogue_id: &str, entry_id: &str) -> Result<()> {
@@ -2695,7 +2784,12 @@ fn parse_jsonl_source(backend: &StorageBackend, source: &JsonlSource) -> Result<
                             .iter()
                             .all(|b| b.is_ascii_whitespace());
                         if remaining_is_blank {
-                            backend.truncate_file(path, valid_end as u64)?;
+                            backend.truncate_file(
+                                path,
+                                u64::try_from(valid_end).map_err(|_| {
+                                    TelostateError::InvalidArgument("JSONL offset overflow".into())
+                                })?,
+                            )?;
                             truncated_torn_lines += 1;
                             break;
                         }

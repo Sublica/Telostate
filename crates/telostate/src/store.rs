@@ -1,10 +1,11 @@
 use crate::model::{ArchivedEpoch, TriadRecord, TriadStatus};
 use crate::{Result, TelostateError};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
+use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -142,6 +143,32 @@ CREATE TABLE IF NOT EXISTS telostate_document_deltas (
     PRIMARY KEY (dialogue_id, doc_id, revision),
     FOREIGN KEY (dialogue_id, doc_id) REFERENCES telostate_documents(dialogue_id, doc_id) ON DELETE CASCADE
 );
+
+CREATE TABLE IF NOT EXISTS telostate_schemas (
+    schema_id TEXT PRIMARY KEY,
+    target_kind TEXT NOT NULL,
+    target_name TEXT NOT NULL,
+    spec_json TEXT NOT NULL,
+    updated_at_ms INTEGER NOT NULL,
+    UNIQUE (target_kind, target_name)
+);
+
+CREATE TABLE IF NOT EXISTS schema_projections (
+    target_kind TEXT NOT NULL,
+    target_id TEXT NOT NULL,
+    dialogue_id TEXT NOT NULL,
+    schema_id TEXT NOT NULL,
+    field_name TEXT NOT NULL,
+    val_text TEXT NOT NULL,
+    val_int INTEGER,
+    PRIMARY KEY (target_kind, dialogue_id, target_id, field_name, val_text)
+);
+CREATE INDEX IF NOT EXISTS idx_schema_projections_schema_field
+    ON schema_projections (schema_id, field_name, val_text);
+CREATE INDEX IF NOT EXISTS idx_schema_projections_dialogue_schema_field
+    ON schema_projections (dialogue_id, schema_id, field_name, val_text);
+CREATE INDEX IF NOT EXISTS idx_schema_projections_schema_field_int
+    ON schema_projections (schema_id, field_name, val_int);
 "#;
 
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(1);
@@ -149,7 +176,8 @@ static TMP_COUNTER: AtomicU64 = AtomicU64::new(1);
 pub(crate) enum StorageBackend {
     Disk {
         entries_dir: PathBuf,
-        blobs_dir: PathBuf,
+        blob_pool: BlobPool,
+        schemas_path: PathBuf,
     },
     Memory {
         blobs: RefCell<BTreeMap<String, Vec<u8>>>,
@@ -173,16 +201,16 @@ impl Store {
             fs::create_dir_all(parent)?;
         }
         let entries_dir = parent.join("entries");
-        let blobs_dir = parent.join("blobs");
+        let blob_pool = BlobPool::open(parent.join("blobs"))?;
         ensure_private_dir(&entries_dir)?;
-        ensure_private_dir(&blobs_dir)?;
 
         let conn = Connection::open(db_path)?;
         let mut store = Self::init(
             conn,
             StorageBackend::Disk {
                 entries_dir,
-                blobs_dir,
+                blob_pool,
+                schemas_path: parent.join("schemas.json"),
             },
         )?;
         store.reconcile_jsonl_index()?;
@@ -192,22 +220,36 @@ impl Store {
     pub fn open_root(root_dir: impl AsRef<Path>) -> Result<Self> {
         let root = root_dir.as_ref();
         ensure_private_dir(root)?;
-        let entries_dir = root.join("entries");
-        let blobs_dir = root.join("blobs");
-        ensure_private_dir(&entries_dir)?;
-        ensure_private_dir(&blobs_dir)?;
+        Self::open(root.join("telostate.sqlite3"))
+    }
 
-        let db_path = root.join("telostate.sqlite3");
-        let conn = Connection::open(db_path)?;
-        let mut store = Self::init(
-            conn,
-            StorageBackend::Disk {
-                entries_dir,
-                blobs_dir,
-            },
-        )?;
-        store.reconcile_jsonl_index()?;
-        Ok(store)
+    pub fn blob_pool(&self) -> Option<&BlobPool> {
+        match &self.backend {
+            StorageBackend::Disk { blob_pool, .. } => Some(blob_pool),
+            StorageBackend::Memory { .. } => None,
+        }
+    }
+
+    pub fn blobs_dir(&self) -> Option<&Path> {
+        self.blob_pool().map(BlobPool::blobs_dir)
+    }
+
+    pub fn blob_path(&self, hash: &str) -> Result<Option<PathBuf>> {
+        if let Some(pool) = self.blob_pool() {
+            return pool.blob_path(hash).map(Some);
+        }
+        validate_blob_digest(hash)?;
+        Ok(None)
+    }
+
+    pub fn has_blob(&self, hash: &str) -> Result<bool> {
+        match &self.backend {
+            StorageBackend::Disk { blob_pool, .. } => blob_pool.has_blob(hash),
+            StorageBackend::Memory { blobs, .. } => {
+                validate_blob_digest(hash)?;
+                Ok(blobs.borrow().contains_key(hash))
+            }
+        }
     }
 
     pub fn open_in_memory() -> Result<Self> {
@@ -292,77 +334,174 @@ impl Store {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoredBlob {
+    pub digest: String,
+    pub size_bytes: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct BlobPool {
+    blobs_dir: PathBuf,
+}
+
+impl BlobPool {
+    pub fn open(blobs_dir: impl AsRef<Path>) -> Result<Self> {
+        let blobs_dir = blobs_dir.as_ref().to_owned();
+        ensure_private_dir(&blobs_dir)?;
+        ensure_private_dir(&blobs_dir.join("tmp"))?;
+        Ok(Self { blobs_dir })
+    }
+
+    pub fn blobs_dir(&self) -> &Path {
+        &self.blobs_dir
+    }
+
+    pub fn blob_path(&self, hash: &str) -> Result<PathBuf> {
+        validate_blob_digest(hash)?;
+        Ok(self.blobs_dir.join(&hash[..2]).join(hash))
+    }
+
+    pub fn has_blob(&self, hash: &str) -> Result<bool> {
+        match fs::metadata(self.blob_path(hash)?) {
+            Ok(info) => Ok(info.is_file()),
+            Err(err) if err.kind() == ErrorKind::NotFound => Ok(false),
+            Err(err) => Err(err.into()),
+        }
+    }
+
+    pub fn put_bytes(&self, bytes: &[u8]) -> Result<StoredBlob> {
+        self.put_reader(bytes)
+    }
+
+    pub fn put_reader<R: Read>(&self, mut reader: R) -> Result<StoredBlob> {
+        stage_file(
+            &self.blobs_dir.join("tmp"),
+            |file| {
+                let mut hasher = blake3::Hasher::new();
+                let mut buf = [0u8; 64 * 1024];
+                loop {
+                    let n = match reader.read(&mut buf) {
+                        Ok(0) => break,
+                        Ok(n) => n,
+                        Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                        Err(e) => return Err(e.into()),
+                    };
+                    hasher.update(&buf[..n]);
+                    file.write_all(&buf[..n])?;
+                }
+                Ok(StoredBlob {
+                    digest: hasher.finalize().to_hex().to_string(),
+                    size_bytes: hasher.count(),
+                })
+            },
+            |tmp, blob| {
+                let target = self.blob_path(&blob.digest)?;
+                ensure_private_dir(&self.blobs_dir.join(&blob.digest[..2]))?;
+                if target.is_file() {
+                    fs::remove_file(tmp)?;
+                } else if let Err(err) = fs::rename(tmp, &target) {
+                    if !target.is_file() {
+                        return Err(err.into());
+                    }
+                    fs::remove_file(tmp)?;
+                }
+                Ok(())
+            },
+        )
+    }
+
+    pub fn get_bytes(&self, hash: &str) -> Result<Vec<u8>> {
+        let mut bytes = Vec::new();
+        self.open_reader(hash)?.read_to_end(&mut bytes)?;
+        Ok(bytes)
+    }
+
+    pub fn open_reader(&self, hash: &str) -> Result<fs::File> {
+        fs::File::open(self.blob_path(hash)?).map_err(|e| match e.kind() {
+            ErrorKind::NotFound => TelostateError::NotFound(format!("blob {hash}")),
+            _ => e.into(),
+        })
+    }
+}
+
+// Only clean up files we created. A stale file from a prior process may share a PID.
+fn stage_file<T>(
+    dir: &Path,
+    write: impl FnOnce(&mut fs::File) -> Result<T>,
+    publish: impl FnOnce(&Path, &T) -> Result<()>,
+) -> Result<T> {
+    let (tmp, mut file) = loop {
+        let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let tmp = dir.join(format!(".telostate.{}.{seq}.tmp", std::process::id()));
+        match fs::File::create_new(&tmp) {
+            Ok(file) => break (tmp, file),
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e.into()),
+        }
+    };
+    let result = (|| {
+        let value = write(&mut file)?;
+        file.sync_data()?;
+        drop(file);
+        publish(&tmp, &value)?;
+        Ok(value)
+    })();
+    if result.is_err() {
+        remove_if_present(&tmp)?;
+    }
+    result
+}
+
+fn remove_if_present(path: &Path) -> Result<()> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e.into()),
+    }
+}
+
 impl StorageBackend {
-    pub(crate) fn put_blob_bytes(&self, bytes: &[u8]) -> Result<String> {
-        let digest = blake3::hash(bytes).to_hex().to_string();
+    pub(crate) fn mirror_schemas(&self, specs: &[crate::SchemaSpec]) -> Result<()> {
+        let Self::Disk { schemas_path, .. } = self else {
+            return Ok(());
+        };
+        if specs.is_empty() {
+            return remove_if_present(schemas_path);
+        }
+        let dir = schemas_path.parent().unwrap_or_else(|| Path::new("."));
+        stage_file(
+            dir,
+            |file| Ok(serde_json::to_writer(file, specs)?),
+            |tmp, ()| Ok(fs::rename(tmp, schemas_path)?),
+        )
+    }
+
+    pub(crate) fn put_blob_reader(&self, mut reader: impl Read) -> Result<StoredBlob> {
         match self {
-            StorageBackend::Disk { blobs_dir, .. } => {
-                let prefix_dir = blobs_dir.join(&digest[..2]);
-                ensure_private_dir(&prefix_dir)?;
-                let target = prefix_dir.join(&digest);
-                if target.exists() {
-                    return Ok(digest);
-                }
-                let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-                let tmp_name = format!(".{digest}.{}.{seq}.tmp", std::process::id());
-                let tmp_path = prefix_dir.join(tmp_name);
-                let write_res = (|| -> std::io::Result<()> {
-                    let mut file = OpenOptions::new()
-                        .write(true)
-                        .create_new(true)
-                        .open(&tmp_path)?;
-                    file.write_all(bytes)?;
-                    file.sync_data()?;
-                    drop(file);
-                    fs::rename(&tmp_path, &target)?;
-                    Ok(())
-                })();
-                if let Err(err) = write_res {
-                    if err.kind() != std::io::ErrorKind::AlreadyExists
-                        && fs::remove_file(&tmp_path)
-                            .is_err_and(|e| e.kind() != std::io::ErrorKind::NotFound)
-                    {
-                        let _stderr_closed = std::io::Write::write_all(
-                            &mut std::io::stderr(),
-                            b"telostate: temporary blob cleanup failed\n",
-                        )
-                        .is_err();
-                    }
-                    if target.exists() {
-                        return Ok(digest);
-                    }
-                    return Err(TelostateError::Io(err));
-                }
-                Ok(digest)
-            }
-            StorageBackend::Memory { blobs, .. } => {
-                blobs
-                    .borrow_mut()
-                    .entry(digest.clone())
-                    .or_insert_with(|| bytes.to_vec());
-                Ok(digest)
+            Self::Disk { blob_pool, .. } => blob_pool.put_reader(reader),
+            Self::Memory { blobs, .. } => {
+                let mut bytes = Vec::new();
+                let size_bytes = u64::try_from(reader.read_to_end(&mut bytes)?)
+                    .map_err(|_| TelostateError::InvalidArgument("blob too large".into()))?;
+                let digest = blake3::hash(&bytes).to_hex().to_string();
+                blobs.borrow_mut().entry(digest.clone()).or_insert(bytes);
+                Ok(StoredBlob { digest, size_bytes })
             }
         }
     }
 
     pub(crate) fn get_blob_bytes(&self, digest: &str) -> Result<Vec<u8>> {
-        validate_blob_digest(digest)?;
         match self {
-            StorageBackend::Disk { blobs_dir, .. } => {
-                let path = blobs_dir.join(&digest[..2]).join(digest);
-                match fs::read(&path) {
-                    Ok(bytes) => Ok(bytes),
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                        Err(TelostateError::NotFound(format!("blob {digest}")))
-                    }
-                    Err(e) => Err(TelostateError::Io(e)),
-                }
+            Self::Disk { blob_pool, .. } => blob_pool.get_bytes(digest),
+            Self::Memory { blobs, .. } => {
+                validate_blob_digest(digest)?;
+                blobs
+                    .borrow()
+                    .get(digest)
+                    .cloned()
+                    .ok_or_else(|| TelostateError::NotFound(format!("blob {digest}")))
             }
-            StorageBackend::Memory { blobs, .. } => blobs
-                .borrow()
-                .get(digest)
-                .cloned()
-                .ok_or_else(|| TelostateError::NotFound(format!("blob {digest}"))),
         }
     }
 
@@ -397,11 +536,7 @@ impl StorageBackend {
         match self {
             StorageBackend::Disk { entries_dir, .. } => {
                 let path = entries_dir.join(filename);
-                match fs::remove_file(path) {
-                    Ok(()) => Ok(()),
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-                    Err(e) => Err(TelostateError::Io(e)),
-                }
+                remove_if_present(&path)
             }
             StorageBackend::Memory { jsonl_logs, .. } => {
                 jsonl_logs.borrow_mut().remove(&filename);
@@ -492,8 +627,8 @@ pub(crate) fn safe_dialogue_filename(dialogue_id: &str) -> String {
         let prefix: String = dialogue_id
             .bytes()
             .filter_map(|b| match b {
-                b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' => Some(b as char),
-                b'A'..=b'Z' => Some((b + 32) as char),
+                b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' => Some(char::from(b)),
+                b'A'..=b'Z' => Some(char::from(b.to_ascii_lowercase())),
                 _ => None,
             })
             .take(32)

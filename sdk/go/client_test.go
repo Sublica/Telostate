@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	telostate "github.com/Sublica/Telostate/sdk/go"
@@ -300,5 +301,91 @@ func TestDialogueLifecycleOverStdio(t *testing.T) {
 	deletedDoc, err := client.DeleteDocument(ctx, "go-dlg-1", "state")
 	if err != nil || !deletedDoc {
 		t.Fatalf("DeleteDocument failed: deleted=%v err=%v", deletedDoc, err)
+	}
+}
+
+func TestSchemasAndSharedBlobsOverStdio(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	c, err := telostate.NewClient(telostate.Config{Binary: testBinary(t), RootDir: root})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+
+	spec := telostate.SchemaSpec{
+		SchemaID: "notes", Target: telostate.SchemaTarget{EntryKind: "note"},
+		Validation: telostate.PayloadSchema{
+			Type: telostate.SchemaObject, Required: []string{"tag"},
+			Properties:           map[string]telostate.PayloadSchema{"tag": {Type: telostate.SchemaString}},
+			AdditionalProperties: telostate.AdditionalPropertiesPolicy{Schema: &telostate.PayloadSchema{Type: telostate.SchemaString}},
+		},
+		Indexes: []telostate.IndexFieldSpec{{FieldName: "tag", Path: "/tag", ValueKind: telostate.IndexText}},
+	}
+	doc := telostate.SchemaSpec{
+		SchemaID: "flags", Target: telostate.SchemaTarget{DocumentNamespace: "flag"},
+		Validation: telostate.PayloadSchema{
+			Type: telostate.SchemaObject, AdditionalProperties: telostate.AdditionalPropertiesPolicy{Deny: true},
+			Properties: map[string]telostate.PayloadSchema{"set": {Type: telostate.SchemaBoolean}, "n": {Type: telostate.SchemaInteger}},
+		},
+		Indexes: []telostate.IndexFieldSpec{{FieldName: "set", Path: "set", ValueKind: telostate.IndexBool}, {FieldName: "n", Path: "n", ValueKind: telostate.IndexInt}},
+	}
+	if err := c.RegisterSchema(ctx, spec); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.RegisterSchemas(ctx, []telostate.SchemaSpec{spec, doc}); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := c.ListSchemas(ctx); err != nil || len(got) != 2 || !got[0].Validation.AdditionalProperties.Deny {
+		t.Fatalf("list: %+v %v", got, err)
+	}
+	if got, err := c.GetSchema(ctx, "notes"); err != nil || got.Validation.AdditionalProperties.Schema == nil || got.Target != spec.Target {
+		t.Fatalf("get: %+v %v", got, err)
+	}
+	if _, err := c.CreateDialogue(ctx, telostate.CreateDialogueRequest{DialogueID: "a"}); err != nil {
+		t.Fatal(err)
+	}
+	req := telostate.AppendEntryRequest{DialogueID: "a", Kind: "note", Payload: map[string]any{"tag": 4}}
+	var remote *telostate.RemoteError
+	if _, err := c.AppendEntry(ctx, req); !errors.As(err, &remote) || remote.Code != "schema_validation_failed" || !strings.Contains(remote.Reason, "$.tag") {
+		t.Fatalf("unexpected validation error: %v", err)
+	}
+	req.Payload = map[string]string{"tag": "one", "body": strings.Repeat("x", 20000)}
+	entry, err := c.AppendEntry(ctx, req)
+	if err != nil || len(entry.Blobs) != 1 {
+		t.Fatalf("offload: %v, blobs %v", err, entry.Blobs)
+	}
+	if dir, err := c.BlobsDir(ctx); err != nil || dir != filepath.Join(root, "blobs") {
+		t.Fatalf("blobs_dir: %q %v", dir, err)
+	}
+	for digest, want := range map[string]bool{entry.Blobs[0].Digest: true, strings.Repeat("0", 64): false} {
+		if got, err := c.HasBlob(ctx, digest); err != nil || got != want {
+			t.Fatalf("has_blob: %v %v", got, err)
+		}
+	}
+	if _, err := c.PutDocument(ctx, telostate.PutDocumentRequest{DocID: "f", DocKind: "flag", Snapshot: map[string]any{"set": false, "n": -3}}); err != nil {
+		t.Fatal(err)
+	}
+	for _, q := range []telostate.QueryBySchemaFieldRequest{
+		{SchemaID: "notes", FieldName: "tag", Value: telostate.TextValue("one")},
+		{SchemaID: "flags", FieldName: "set", Value: telostate.BoolValue(false)},
+		{SchemaID: "flags", FieldName: "n", Value: telostate.IntValue(-3)},
+	} {
+		q.IncludePayload = true
+		hits, err := c.QueryBySchemaField(ctx, q)
+		if err != nil || len(hits) != 1 || len(hits[0].Payload) == 0 {
+			t.Fatalf("query %+v: %v (%d rows)", q, err, len(hits))
+		}
+		if q.SchemaID == "notes" && (hits[0].TargetID != entry.EntryID || len(hits[0].Payload) < 20000) {
+			t.Fatal("missing hydrated payload")
+		}
+		if q.SchemaID == "flags" && (hits[0].TargetKind != telostate.ProjectedDocument || hits[0].ValInt == nil) {
+			t.Fatal("missing document projection")
+		}
+	}
+	for _, want := range []bool{true, false} {
+		if got, err := c.UnregisterSchema(ctx, "notes"); err != nil || got != want {
+			t.Fatalf("unregister: %v %v", got, err)
+		}
 	}
 }

@@ -13,9 +13,11 @@ use crate::model::{
     TelosSpec, TriadRecord, TriadStatus, WorkingState,
 };
 use crate::store::{Store, insert_epoch_archive, read_triad, upsert_triad};
+use crate::{BlobPool, QueryBySchemaFieldRequest, SchemaProjectionMatch, SchemaSpec};
 use crate::{Result, TelostateError};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
+use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ConditionInput {
@@ -482,6 +484,57 @@ impl Custodian {
     // ------------------------------------------------------------------------
     // Dialogue Runtime Primitives (delegated to Store)
     // ------------------------------------------------------------------------
+
+    pub fn register_schema(&mut self, spec: &SchemaSpec) -> Result<()> {
+        self.store.register_schema(spec)
+    }
+
+    pub fn register_schemas(&mut self, specs: &[SchemaSpec]) -> Result<()> {
+        self.store.register_schemas(specs)
+    }
+
+    pub fn get_schema(&self, schema_id: &str) -> Result<SchemaSpec> {
+        self.store.get_schema(schema_id)
+    }
+
+    pub fn list_schemas(&self) -> Result<Vec<SchemaSpec>> {
+        self.store.list_schemas()
+    }
+
+    pub fn unregister_schema(&mut self, schema_id: &str) -> Result<bool> {
+        self.store.unregister_schema(schema_id)
+    }
+
+    pub fn query_by_schema_field(
+        &self,
+        req: QueryBySchemaFieldRequest,
+    ) -> Result<Vec<SchemaProjectionMatch>> {
+        self.store.query_by_schema_field(req)
+    }
+
+    pub fn blob_pool(&self) -> Option<&BlobPool> {
+        self.store.blob_pool()
+    }
+
+    pub fn blobs_dir(&self) -> Option<&Path> {
+        self.store.blobs_dir()
+    }
+
+    pub fn blob_path(&self, hash: &str) -> Result<Option<PathBuf>> {
+        self.store.blob_path(hash)
+    }
+
+    pub fn has_blob(&self, hash: &str) -> Result<bool> {
+        self.store.has_blob(hash)
+    }
+
+    pub fn put_blob_reader<R: std::io::Read>(
+        &self,
+        reader: R,
+        media_type: &str,
+    ) -> Result<BlobRef> {
+        self.store.put_blob_reader(reader, media_type)
+    }
 
     pub fn put_blob(&self, bytes: &[u8], media_type: &str) -> Result<BlobRef> {
         self.store.put_blob(bytes, media_type)

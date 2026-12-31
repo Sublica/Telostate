@@ -2,7 +2,15 @@ pub mod custodian;
 pub mod dialogue;
 pub mod model;
 pub mod protocol;
+pub mod schema;
 pub mod store;
+
+pub use schema::{
+    AdditionalPropertiesPolicy, IndexFieldSpec, IndexValueKind, PayloadSchema, ProjectedTargetKind,
+    QueryBySchemaFieldRequest, SchemaProjectionMatch, SchemaScalarValue, SchemaSpec, SchemaTarget,
+    SchemaValueType,
+};
+pub use store::{BlobPool, Store, StoredBlob};
 
 use thiserror::Error;
 
@@ -31,6 +39,12 @@ pub enum TelostateError {
         resource: String,
         from: String,
         to: String,
+    },
+    #[error("schema_validation_failed: schema {schema_id} rejected {target}: {reason}")]
+    SchemaValidation {
+        schema_id: String,
+        target: String,
+        reason: String,
     },
     #[error("invalid_argument: {0}")]
     InvalidArgument(String),

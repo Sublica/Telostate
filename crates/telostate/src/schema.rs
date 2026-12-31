@@ -558,31 +558,145 @@ fn insert_spec(tx: &Transaction<'_>, spec: &SchemaSpec) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn restore_schemas(tx: &Transaction<'_>, backend: &StorageBackend) -> Result<bool> {
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SchemaMirror {
+    revision: u64,
+    digest: String,
+    schemas: Vec<SchemaSpec>,
+}
+
+fn schema_digest(revision: u64, specs: &[SchemaSpec]) -> Result<String> {
+    Ok(blake3::hash(&serde_json::to_vec(&(revision, specs))?)
+        .to_hex()
+        .to_string())
+}
+
+fn schema_head(conn: &Connection) -> Result<Option<(u64, String)>> {
+    Ok(conn
+        .query_row(
+            "SELECT revision, digest FROM telostate_schema_head WHERE singleton = 1",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?)
+}
+
+fn save_head(tx: &Transaction<'_>, revision: u64, specs: &[SchemaSpec]) -> Result<()> {
+    tx.execute(
+        "INSERT OR REPLACE INTO telostate_schema_head VALUES (1, ?1, ?2)",
+        params![revision, schema_digest(revision, specs)?],
+    )?;
+    Ok(())
+}
+
+fn read_mirror(backend: &StorageBackend) -> Result<Option<Vec<u8>>> {
     let StorageBackend::Disk { schemas_path, .. } = backend else {
-        return Ok(false);
+        return Ok(None);
     };
-    if tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM telostate_schemas)",
-        [],
-        |row| row.get::<_, bool>(0),
-    )? {
+    match fs::read(schemas_path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
+fn invalid_registry() -> TelostateError {
+    TelostateError::InvalidArgument(
+        "schema registry does not match its committed revision and digest".into(),
+    )
+}
+
+pub(crate) fn initialize_registry(
+    tx: &Transaction<'_>,
+    backend: &StorageBackend,
+    cold: bool,
+) -> Result<()> {
+    if schema_head(tx)?.is_some() {
+        return Ok(());
+    }
+    // Only a database without Telostate tables can bootstrap from an
+    // unversioned file. An existing empty registry is authoritative.
+    let mut specs = read_specs(tx)?;
+    let mut revision = u64::from(!specs.is_empty());
+    if cold && let Some(bytes) = read_mirror(backend)? {
+        if bytes.trim_ascii_start().starts_with(b"[") {
+            specs = serde_json::from_slice(&bytes)?;
+            specs.sort_by(|a, b| a.schema_id.cmp(&b.schema_id));
+            revision = 1;
+        } else {
+            let mirror: SchemaMirror = serde_json::from_slice(&bytes)?;
+            if (mirror.revision == 0 && !mirror.schemas.is_empty())
+                || mirror.digest != schema_digest(mirror.revision, &mirror.schemas)?
+            {
+                return Err(invalid_registry());
+            }
+            revision = mirror.revision;
+            specs = mirror.schemas;
+        }
+        for spec in &specs {
+            spec.check_definition()?;
+            insert_spec(tx, spec)?;
+        }
+    }
+    save_head(tx, revision, &specs)
+}
+
+// A damaged table may be repaired only from an exact copy of the committed
+// registry. A stale or partially written mirror never gets a vote.
+pub(crate) fn restore_schemas(tx: &Transaction<'_>, backend: &StorageBackend) -> Result<bool> {
+    let (revision, digest) = schema_head(tx)?.ok_or_else(invalid_registry)?;
+    let specs = read_specs(tx)?;
+    if digest == schema_digest(revision, &specs)? {
         return Ok(false);
     }
-    let bytes = match fs::read(schemas_path) {
-        Ok(bytes) => bytes,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-        Err(e) => return Err(e.into()),
-    };
-    let specs: Vec<SchemaSpec> = serde_json::from_slice(&bytes)?;
-    for spec in &specs {
+    let bytes = read_mirror(backend)?.ok_or_else(invalid_registry)?;
+    let mirror: SchemaMirror = serde_json::from_slice(&bytes)?;
+    if revision != mirror.revision
+        || digest != mirror.digest
+        || digest != schema_digest(revision, &mirror.schemas)?
+        || !specs.iter().all(|s| mirror.schemas.contains(s))
+    {
+        return Err(invalid_registry());
+    }
+    for spec in mirror.schemas.iter().filter(|s| !specs.contains(s)) {
         spec.check_definition()?;
         insert_spec(tx, spec)?;
     }
-    Ok(!specs.is_empty())
+    Ok(true)
 }
 
 impl Store {
+    pub(crate) fn sync_schema_mirror(&mut self) -> Result<()> {
+        if matches!(self.backend, StorageBackend::Memory { .. }) {
+            return Ok(());
+        }
+        // Re-read after commit so a delayed publisher cannot replace a
+        // concurrent writer's newer mirror with its own snapshot.
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let (revision, digest) = schema_head(&tx)?.ok_or_else(invalid_registry)?;
+        let previous = read_mirror(&self.backend)?;
+        if revision == 0 && previous.is_none() {
+            return Ok(());
+        }
+        let schemas = read_specs(&tx)?;
+        if digest != schema_digest(revision, &schemas)? {
+            return Err(invalid_registry());
+        }
+        let bytes = serde_json::to_vec(&SchemaMirror {
+            revision,
+            digest,
+            schemas,
+        })?;
+        if previous.as_deref() != Some(&bytes) {
+            self.backend.mirror_schemas(&bytes)?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     pub fn register_schema(&mut self, spec: &SchemaSpec) -> Result<()> {
         self.register_schemas(std::slice::from_ref(spec))
     }
@@ -609,11 +723,17 @@ impl Store {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let (revision, digest) = schema_head(&tx)?.ok_or_else(invalid_registry)?;
         let before = read_specs(&tx)?;
+        if digest != schema_digest(revision, &before)? {
+            return Err(invalid_registry());
+        }
         let mut after = before.clone();
         edit(&mut after);
         after.sort_by(|a, b| a.schema_id.cmp(&b.schema_id));
         if before == after {
+            tx.commit()?;
+            self.sync_schema_mirror()?;
             return Ok(false);
         }
 
@@ -631,11 +751,19 @@ impl Store {
             insert_spec(&tx, new)?;
             backfill_schema(&tx, &self.backend, new)?;
         }
-        self.backend.mirror_schemas(&after)?;
-        if let Err(error) = tx.commit() {
-            self.backend.mirror_schemas(&before)?;
-            return Err(error.into());
+        if let StorageBackend::Disk { schemas_path, .. } = &self.backend
+            && schemas_path.is_dir()
+        {
+            return Err(std::io::Error::from(std::io::ErrorKind::IsADirectory).into());
         }
+        save_head(
+            &tx,
+            revision.checked_add(1).ok_or_else(invalid_registry)?,
+            &after,
+        )?;
+        tx.commit()?;
+        self.sync_schema_mirror()
+            .map_err(crate::store::pending_sync)?;
         Ok(true)
     }
 

@@ -108,7 +108,7 @@ fn query(
 }
 
 #[test]
-fn registry_backfills_replaces_and_removes_the_last_mirror() {
+fn registry_backfills_replaces_and_mirrors_an_explicit_clear() {
     let root = Root::new();
     let path = root.0.join("schemas.json");
     let mut store = Store::open_root(&root.0).unwrap();
@@ -194,7 +194,10 @@ fn registry_backfills_replaces_and_removes_the_last_mirror() {
     );
     assert!(store.unregister_schema("replacement").unwrap());
     assert!(!store.unregister_schema("replacement").unwrap());
-    assert!(!path.exists());
+    let cleared: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    assert_eq!(cleared["schemas"], json!([]));
+    assert_eq!(cleared["revision"], 5);
+    assert_eq!(cleared["digest"].as_str().unwrap().len(), 64);
     assert!(
         store
             .query_by_schema_field(query("replacement", "active", true))
@@ -642,4 +645,267 @@ fn compact_protocol_rejects_malformed_policy_and_preserves_inline_objects() {
         "dialogueId":"d","value":"ordinary text","includePayload":true}),
     );
     assert_eq!(found.result.unwrap()[0]["payload"], value);
+}
+
+#[test]
+fn mirror_repairs_stale_and_partial_files_but_rejects_damaged_cold_start() {
+    let root = Root::new();
+    let path = root.0.join("schemas.json");
+    let db = root.0.join("telostate.sqlite3");
+    let mut store = Store::open_root(&root.0).unwrap();
+    store.register_schema(&notes()).unwrap();
+    let old = fs::read(&path).unwrap();
+    store.register_schema(&docs()).unwrap();
+    let current = fs::read(&path).unwrap();
+    drop(store);
+
+    let mut partial: Value = serde_json::from_slice(&current).unwrap();
+    partial["schemas"].as_array_mut().unwrap().pop();
+    let partial = serde_json::to_vec(&partial).unwrap();
+    for bad in [&old, &partial, &b"{".to_vec()] {
+        fs::write(&path, bad).unwrap();
+        let store = Store::open_root(&root.0).unwrap();
+        assert_eq!(store.list_schemas().unwrap(), vec![docs(), notes()]);
+        assert_eq!(fs::read(&path).unwrap(), current);
+    }
+    fs::remove_file(&db).unwrap();
+    fs::write(&path, &partial).unwrap();
+    assert!(Store::open_root(&root.0).is_err());
+    assert_eq!(fs::read(&path).unwrap(), partial);
+    fs::write(&path, &current).unwrap();
+    let mut store = Store::open_root(&root.0).unwrap();
+    assert_eq!(store.list_schemas().unwrap(), vec![docs(), notes()]);
+    store.unregister_schema("notes").unwrap();
+    store.unregister_schema("docs").unwrap();
+    drop(store);
+    let empty = fs::read(&path).unwrap();
+    fs::write(&path, old).unwrap();
+    assert!(
+        Store::open_root(&root.0)
+            .unwrap()
+            .list_schemas()
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(fs::read(&path).unwrap(), empty);
+    fs::remove_file(&db).unwrap();
+    let mut store = Store::open_root(&root.0).unwrap();
+    assert!(store.list_schemas().unwrap().is_empty());
+    store.register_schema(&notes()).unwrap();
+    let mirror: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    assert_eq!(mirror["revision"], 5);
+}
+
+#[test]
+fn legacy_unmarked_root_upgrades_without_cross_database_replay() {
+    let root = Root::new();
+    let db = root.0.join("alpha.sqlite");
+    let other = root.0.join("beta.sqlite");
+    let path = root.0.join("schemas.json");
+    let mut store = Store::open(&db).unwrap();
+    dialogue(&mut store).unwrap();
+    store.register_schema(&docs()).unwrap();
+    store
+        .with_immediate_tx(|tx| {
+            tx.execute_batch("DROP TABLE telostate_schema_head; DROP TABLE telostate_log_heads;")?;
+            Ok(())
+        })
+        .unwrap();
+    drop(store);
+    fs::remove_file(root.0.join(".telostate-owner")).unwrap();
+    fs::write(&path, serde_json::to_vec(&[notes()]).unwrap()).unwrap();
+    assert!(Store::open(&other).is_err());
+    assert!(!other.exists());
+    let store = Store::open(&db).unwrap();
+    assert_eq!(store.list_schemas().unwrap(), vec![docs()]);
+    assert!(store.get_dialogue("a").is_ok());
+    assert!(Store::open(&other).is_err());
+    assert!(Store::open_root(&root.0).is_err());
+    assert!(!other.exists());
+    drop(store);
+    fs::remove_file(&db).unwrap();
+    assert!(Store::open(&other).is_err());
+    fs::write(&path, serde_json::to_vec(&[notes()]).unwrap()).unwrap();
+    assert_eq!(
+        Store::open(&db).unwrap().list_schemas().unwrap(),
+        vec![notes()]
+    );
+    let mirror: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    assert_eq!(mirror["revision"], 1);
+}
+
+#[test]
+fn concurrent_first_open_has_exactly_one_owner() {
+    let root = Root::new();
+    let barrier = std::sync::Barrier::new(2);
+    std::thread::scope(|scope| {
+        let open = |name: &str| {
+            barrier.wait();
+            Store::open(root.0.join(name)).is_ok()
+        };
+        let first = scope.spawn(move || open("alpha.sqlite"));
+        let second = open("beta.sqlite");
+        assert_ne!(first.join().unwrap(), second);
+    });
+    assert_ne!(
+        root.0.join("alpha.sqlite").exists(),
+        root.0.join("beta.sqlite").exists()
+    );
+}
+
+#[test]
+fn replay_cannot_repair_a_tail_while_another_connection_owns_the_writer_lock() {
+    let root = Root::new();
+    let mut writer = Store::open_root(&root.0).unwrap();
+    dialogue(&mut writer).unwrap();
+    let mut reader = Store::open_root(&root.0).unwrap();
+    reader
+        .with_immediate_tx(|tx| {
+            tx.busy_timeout(std::time::Duration::ZERO)?;
+            Ok(())
+        })
+        .unwrap();
+    let log = root.0.join("entries/a.jsonl");
+    let complete = fs::read(&log).unwrap();
+    let mut torn = complete.clone();
+    torn.extend_from_slice(br#"{"op":"append""#);
+    writer
+        .with_immediate_tx(|_| {
+            fs::write(&log, &torn)?;
+            assert!(matches!(
+                reader.reconcile_jsonl_index(),
+                Err(TelostateError::Storage(_))
+            ));
+            assert_eq!(fs::read(&log)?, torn);
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(
+        reader.reconcile_jsonl_index().unwrap().truncated_torn_lines,
+        1
+    );
+    assert_eq!(fs::read(log).unwrap(), complete);
+}
+
+#[test]
+fn concurrent_rebuilds_preserve_the_latest_committed_revision() {
+    let root = Root::new();
+    let mut writer = Store::open_root(&root.0).unwrap();
+    dialogue(&mut writer).unwrap();
+    let mut reader = Store::open_root(&root.0).unwrap();
+    let barrier = std::sync::Barrier::new(2);
+    std::thread::scope(|scope| {
+        let sync = &barrier;
+        scope.spawn(move || {
+            sync.wait();
+            for n in 0..20 {
+                writer.append_entry(entry(json!(n))).unwrap();
+            }
+        });
+        barrier.wait();
+        for _ in 0..10 {
+            reader.rebuild_index_from_jsonl().unwrap();
+        }
+    });
+    assert_eq!(reader.get_dialogue("a").unwrap().revision, 21);
+    assert_eq!(reader.reconcile_jsonl_index().unwrap().entries_rebuilt, 0);
+    assert_eq!(
+        fs::read_to_string(root.0.join("entries/a.jsonl"))
+            .unwrap()
+            .lines()
+            .count(),
+        21
+    );
+}
+
+#[test]
+fn stale_logs_cannot_erase_entries_and_equal_revision_requires_matching_digest() {
+    let root = Root::new();
+    let log = root.0.join("entries/a.jsonl");
+    let mut store = Store::open_root(&root.0).unwrap();
+    dialogue(&mut store).unwrap();
+    let stale = fs::read(&log).unwrap();
+    let latest = store.append_entry(entry(json!("fresh"))).unwrap();
+    let complete = fs::read_to_string(&log).unwrap();
+    fs::write(&log, stale).unwrap();
+    assert_eq!(store.reconcile_jsonl_index().unwrap().entries_rebuilt, 0);
+    assert_eq!(store.rebuild_index_from_jsonl().unwrap().entries_rebuilt, 0);
+    assert_eq!(store.get_dialogue("a").unwrap().revision, 2);
+    assert_eq!(store.get_entry(&latest.entry_id).unwrap(), latest);
+    fs::write(&log, complete.replace("fresh", "stale")).unwrap();
+    assert!(store.reconcile_jsonl_index().is_err());
+    assert_eq!(store.get_entry(&latest.entry_id).unwrap(), latest);
+    fs::write(&log, complete).unwrap();
+    store
+        .with_immediate_tx(|tx| {
+            tx.execute("UPDATE telostate_entries SET payload_json = 'null'", [])?;
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(store.reconcile_jsonl_index().unwrap().entries_rebuilt, 1);
+    assert_eq!(store.get_entry(&latest.entry_id).unwrap(), latest);
+}
+
+#[test]
+fn failed_commits_never_publish_appends_or_remove_logs() {
+    let root = Root::new();
+    let log = root.0.join("entries/a.jsonl");
+    let mut store = Store::open_root(&root.0).unwrap();
+    dialogue(&mut store).unwrap();
+    let before = fs::read(&log).unwrap();
+    store.with_immediate_tx(|tx| {
+        tx.execute_batch("CREATE TABLE fail_commit (ref TEXT REFERENCES telostate_dialogues(dialogue_id) DEFERRABLE INITIALLY DEFERRED);
+            CREATE TRIGGER fail_write AFTER INSERT ON telostate_pending_log
+            BEGIN INSERT INTO fail_commit VALUES ('missing'); END;")?;
+        Ok(())
+    }).unwrap();
+    assert!(store.append_entry(entry(json!("rejected"))).is_err());
+    assert!(store.delete_dialogue("a").is_err());
+    assert_eq!(fs::read(&log).unwrap(), before);
+    drop(store);
+    let store = Store::open_root(&root.0).unwrap();
+    assert_eq!(store.get_dialogue("a").unwrap().revision, 1);
+}
+
+#[test]
+fn interrupted_sync_resumes_partial_append_once_and_retries_committed_delete() {
+    let root = Root::new();
+    let log = root.0.join("entries/a.jsonl");
+    let mut store = Store::open_root(&root.0).unwrap();
+    dialogue(&mut store).unwrap();
+    let before = fs::read(&log).unwrap();
+    store.append_entry(entry(json!(1))).unwrap();
+    let complete = fs::read(&log).unwrap();
+    for end in [before.len() + 5, complete.len()] {
+        store
+            .with_immediate_tx(|tx| {
+                tx.execute(
+                    "INSERT INTO telostate_pending_log VALUES (1,'a',?1,?2)",
+                    rusqlite::params![before.len(), &complete[before.len()..]],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        fs::write(&log, &complete[..end]).unwrap();
+        drop(store);
+        store = Store::open_root(&root.0).unwrap();
+        assert_eq!(fs::read(&log).unwrap(), complete);
+        assert_eq!(store.get_dialogue("a").unwrap().revision, 2);
+    }
+    fs::remove_file(&log).unwrap();
+    fs::create_dir(&log).unwrap();
+    let error = store.delete_dialogue("a").unwrap_err();
+    assert!(error.to_string().contains("SQLite committed"));
+    assert!(matches!(
+        store.get_dialogue("a"),
+        Err(TelostateError::NotFound(_))
+    ));
+    drop(store);
+    fs::remove_dir(&log).unwrap();
+    fs::write(&log, &complete).unwrap();
+    let mut store = Store::open_root(&root.0).unwrap();
+    assert!(!log.exists());
+    assert!(store.get_dialogue("a").is_err());
+    dialogue(&mut store).unwrap();
+    assert_eq!(store.get_dialogue("a").unwrap().revision, 1);
 }

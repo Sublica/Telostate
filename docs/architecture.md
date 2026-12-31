@@ -19,7 +19,7 @@ Every tracked execution record (`TriadRecord`) holds a `telos_id`, a lifecycle `
    - Supports optimistic CAS updates (`expected_revision`) returning `revision_conflict` on mismatch.
 2. **`Entry` (`entries/<safe_id>.jsonl`, `blobs/<2hex>/<64hex>`, `telostate_entries`, `telostate_entries_fts`)**:
    - Tree/DAG transcript (`parent_id`, monotonic 1-based `seq` per dialogue, `kind`, `actor_id`, `causation_id`, `correlation_id`, optional `workspace_commit`, `finalized`, `search_text`, `payload`, `blobs`).
-   - Every create/patch/append/update/checkout/fork writes a durable append-only JSONL record (`flush` + `sync_data`) before committing SQLite.
+   - Each transcript mutation commits its JSONL batch, starting byte offset and dialogue checkpoint in SQLite with the corresponding rows. Deletion commits a tombstone and queues file removal. A second `IMMEDIATE` transaction synchronizes the file and clears the pending operation. Every subsequent transcript writer drains pending work under the same lock before making changes. A partial append resumes only when the existing suffix matches the committed bytes.
    - Payloads whose serialized JSON exceeds `INLINE_PAYLOAD_LIMIT` (`16 KiB`) are automatically offloaded into BLAKE3 content-addressed `blobs/` as `system_payload` blobs, stored as compact stubs in JSONL and SQLite, and transparently rehydrated on read.
    - Supports cursor pagination (`before_seq` / `after_seq` / `limit`), active-branch or arbitrary-leaf lineage resolution, in-place `checkout_leaf`, zero-copy blob-sharing `fork_dialogue`, FTS5 full-text search, and full index reconstruction (`rebuild_index_from_jsonl`) with torn trailing-line truncation.
 3. **`Submission` (`telostate_submissions`)**:
@@ -36,7 +36,9 @@ Every tracked execution record (`TriadRecord`) holds a `telos_id`, a lifecycle `
 
 - `journal_mode = WAL`, `synchronous = FULL`, `fullfsync = ON`, `foreign_keys = ON`, `trusted_schema = OFF`, `busy_timeout = 8000ms`.
 - Constructors: `Store::open_root(root_dir)` (`<root>/telostate.sqlite3`, `<root>/entries/`, `<root>/blobs/` with `0700` directory permissions on Unix), `Store::open(db_path)` (sibling `entries/` and `blobs/`), and `Store::open_in_memory()` (pure in-memory SQLite, blobs, and JSONL logs for tests).
-- File-backed opens automatically run `reconcile_jsonl_index()` to recover any unindexed JSONL records and truncate torn trailing partial lines.
+- Use one root per database. The first open binds `.telostate-owner` to the database filename. Existing single-database roots upgrade in place. An unmarked directory with conflicting database names must be separated before opening. Keep the marker when moving the root.
+- File-backed opens run `reconcile_jsonl_index()`. Both reconciliation and full rebuild take the SQLite write lock before listing logs or truncating a torn tail. Replay checks consecutive dialogue revisions, entry sequences and a rolling BLAKE3 digest at the committed revision. Older files cannot replace newer rows. Restore a stale or conflicting file from backup before appending to that history.
+- If synchronization fails after commit, the error reports that SQLite committed. Reopen or reconcile and inspect state before retrying the mutation. Preserve the database and WAL during recovery. Losing SQLite before synchronization also loses any pending appends, removals or registry updates.
 - All tables are created idempotently with `CREATE TABLE IF NOT EXISTS` and transitions run inside `IMMEDIATE` transactions.
 
 ## Runtime schemas
@@ -50,9 +52,9 @@ Each `SchemaSpec` binds a unique `schema_id` to one `entry_kind` (matched agains
 
 ### Index recovery
 
-The registry lives in `telostate_schemas`. Registration backfills `schema_projections` from matching historical records without retroactive validation. A disk store mirrors the complete list to a synced temporary file beside the database and renames it to `schemas.json` before committing. Removing the last schema removes the file. Mirror write failures abort the transaction. SQLite and the filesystem have separate crash boundaries.
+The registry lives in `telostate_schemas`. Registration backfills `schema_projections` from matching historical records without retroactive validation. SQLite commits the registry, its monotonic revision and a BLAKE3 digest together. Under a fresh write lock the publisher reads the current committed state and atomically replaces `schemas.json` with `{revision, digest, schemas}`. Removing the last schema publishes an empty list at the next revision.
 
-On reconciliation or a full rebuild, an empty registry is restored from `schemas.json` before replay. Rebuilt entries are indexed from their full payloads, including JSON retrieved from `system_payload` blobs. Existing SQLite documents are reindexed from their snapshots. Keep a database backup for documents and other SQLite-only state. JSONL and blobs recover the transcript after database loss.
+A healthy database repairs stale, missing or damaged mirrors. Missing schema rows can be recovered only when the mirror matches both the committed revision and digest. A new database can import a verified mirror or a legacy array from a pre-0.3.1 root. A damaged versioned mirror stops cold recovery without overwriting the file. Rebuilt entries are indexed from their full payloads, including JSON retrieved from `system_payload` blobs. Existing SQLite documents are reindexed from their snapshots. Keep a database backup for documents and other SQLite-only state. JSONL and blobs recover the transcript after database loss.
 
 ### Shared content storage
 

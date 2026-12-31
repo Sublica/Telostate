@@ -1,3 +1,4 @@
+use crate::journal::{LogHead, inconsistent_log};
 use crate::schema::{self, SchemaSpec, SchemaTarget};
 use crate::store::{JsonlSource, StorageBackend, Store};
 use crate::{Result, TelostateError};
@@ -866,7 +867,7 @@ impl Store {
             let line = serde_json::to_string(&JsonlRecord::Dialogue {
                 dialogue: dialogue.clone(),
             })?;
-            backend.append_jsonl_lines(&dialogue.dialogue_id, &[line])?;
+            backend.queue_append(tx, &dialogue.dialogue_id, dialogue.revision, &[line])?;
             upsert_dialogue_row(tx, &dialogue)?;
             Ok(dialogue)
         })
@@ -911,7 +912,7 @@ impl Store {
             let line = serde_json::to_string(&JsonlRecord::Dialogue {
                 dialogue: dialogue.clone(),
             })?;
-            backend.append_jsonl_lines(&dialogue.dialogue_id, &[line])?;
+            backend.queue_append(tx, &dialogue.dialogue_id, dialogue.revision, &[line])?;
             upsert_dialogue_row(tx, &dialogue)?;
             Ok(dialogue)
         })
@@ -1035,7 +1036,7 @@ impl Store {
             let line = serde_json::to_string(&JsonlRecord::Dialogue {
                 dialogue: dlg.clone(),
             })?;
-            backend.append_jsonl_lines(&dlg.dialogue_id, &[line])?;
+            backend.queue_append(tx, &dlg.dialogue_id, dlg.revision, &[line])?;
             upsert_dialogue_row(tx, &dlg)?;
             Ok(dlg)
         })
@@ -1060,7 +1061,9 @@ impl Store {
                 "DELETE FROM telostate_dialogues WHERE dialogue_id = ?1",
                 params![dialogue_id],
             )?;
-            backend.remove_jsonl_file(dialogue_id)?;
+            if deleted > 0 {
+                backend.queue_delete(tx, dialogue_id)?;
+            }
             Ok(deleted > 0)
         })
     }
@@ -1151,7 +1154,7 @@ impl Store {
                 dialogue_revision: dlg.revision,
                 advance_active_leaf: advance_leaf,
             })?;
-            backend.append_jsonl_lines(&dlg.dialogue_id, &[line])?;
+            backend.queue_append(tx, &dlg.dialogue_id, dlg.revision, &[line])?;
 
             insert_entry_row(tx, &stored_entry)?;
             upsert_entry_fts(tx, &stored_entry)?;
@@ -1238,7 +1241,7 @@ impl Store {
                 updated_at_ms: now,
                 dialogue_revision: dlg.revision,
             })?;
-            backend.append_jsonl_lines(&dlg.dialogue_id, &[line])?;
+            backend.queue_append(tx, &dlg.dialogue_id, dlg.revision, &[line])?;
 
             insert_entry_row(tx, &entry)?;
             upsert_entry_fts(tx, &entry)?;
@@ -1329,7 +1332,7 @@ impl Store {
             let line = serde_json::to_string(&JsonlRecord::Dialogue {
                 dialogue: dlg.clone(),
             })?;
-            backend.append_jsonl_lines(&dlg.dialogue_id, &[line])?;
+            backend.queue_append(tx, &dlg.dialogue_id, dlg.revision, &[line])?;
             upsert_dialogue_row(tx, &dlg)?;
             Ok(dlg)
         })
@@ -1429,7 +1432,7 @@ impl Store {
                 copied.push(new_entry);
             }
 
-            backend.append_jsonl_lines(&new_dlg.dialogue_id, &lines)?;
+            backend.queue_append(tx, &new_dlg.dialogue_id, new_dlg.revision, &lines)?;
             upsert_dialogue_row(tx, &new_dlg)?;
             for entry in &copied {
                 insert_entry_row(tx, entry)?;
@@ -1478,52 +1481,30 @@ impl Store {
     }
 
     fn replay_jsonl_sources(&mut self, full_rebuild: bool) -> Result<RebuildReport> {
-        let sources = self.backend.list_jsonl_sources()?;
-        let mut report = RebuildReport::default();
-
-        let mut parsed_files = Vec::new();
-        for source in sources {
-            report.files_scanned += 1;
-            let parsed = parse_jsonl_source(&self.backend, &source)?;
-            report.truncated_torn_lines += parsed.truncated_torn_lines;
-            if let Some(state) = parsed.state {
-                parsed_files.push(state);
-            }
-        }
-
-        self.with_immediate_tx_and_backend(|tx, backend| {
+        let report = self.with_immediate_tx_and_backend(|tx, backend| {
+            let mut report = RebuildReport::default();
             let restored = schema::restore_schemas(tx, backend)?;
             if restored || full_rebuild {
                 tx.execute("DELETE FROM schema_projections", [])?;
             }
-            if full_rebuild {
-                tx.execute("DELETE FROM telostate_entries_fts", [])?;
-                tx.execute("DELETE FROM telostate_entries", [])?;
-            }
 
-            for file_state in parsed_files {
+            for source in backend.list_jsonl_sources()? {
+                report.files_scanned += 1;
+                let parsed = parse_jsonl_source(tx, &source)?;
+                report.truncated_torn_lines += parsed.truncated_torn_lines;
+                let Some(file_state) = parsed.state else { continue };
                 let dlg_id = &file_state.dialogue.dialogue_id;
-                let needs_sync = if full_rebuild {
-                    true
-                } else {
-                    match read_dialogue(tx, dlg_id)? {
-                        None => true,
-                        Some(db_dlg) => {
-                            let db_count: usize = tx.query_row(
-                                "SELECT COUNT(*) FROM telostate_entries WHERE dialogue_id = ?1",
-                                params![dlg_id],
-                                |row| row.get::<_, usize>(0),
-                            )?;
-                            db_dlg.revision < file_state.dialogue.revision
-                                || db_count != file_state.entries.len()
-                        }
+                let mut ordered: Vec<&Entry> = file_state.entries.values().collect();
+                ordered.sort_by_key(|e| e.seq);
+                if let Some(current) = read_dialogue(tx, dlg_id)? {
+                    if current.revision > file_state.dialogue.revision {
+                        continue;
                     }
-                };
-
-                if !needs_sync {
-                    continue;
+                    if !full_rebuild && current == file_state.dialogue &&
+                        load_all_entries_for_dialogue(tx, dlg_id)?.iter().eq(ordered.iter().copied()) {
+                        continue;
+                    }
                 }
-
                 upsert_dialogue_row(tx, &file_state.dialogue)?;
                 if !restored && !full_rebuild {
                     tx.execute("DELETE FROM schema_projections WHERE target_kind = 'entry' AND dialogue_id = ?1", [dlg_id])?;
@@ -1537,12 +1518,13 @@ impl Store {
                     params![dlg_id],
                 )?;
 
-                let mut ordered: Vec<&Entry> = file_state.entries.values().collect();
-                ordered.sort_by_key(|e| e.seq);
                 for entry in ordered {
+                    if read_stored_entry(tx, &entry.entry_id)?.is_some() {
+                        return Err(inconsistent_log(dlg_id));
+                    }
                     insert_entry_row(tx, entry)?;
                     upsert_entry_fts(tx, entry)?;
-                    if !restored {
+                    if !restored && !full_rebuild {
                         project_stored_entry(tx, backend, entry)?;
                     }
                     report.entries_rebuilt += 1;
@@ -1552,7 +1534,7 @@ impl Store {
             }
 
             for spec in schema::read_specs(tx)? {
-                if restored || matches!(spec.target, SchemaTarget::DocumentNamespace(_)) {
+                if restored || full_rebuild || matches!(spec.target, SchemaTarget::DocumentNamespace(_)) {
                     if !restored && !full_rebuild {
                         tx.execute("DELETE FROM schema_projections WHERE schema_id = ?1", [&spec.schema_id])?;
                     }
@@ -1560,7 +1542,9 @@ impl Store {
                 }
             }
             Ok(report)
-        })
+        })?;
+        self.sync_schema_mirror()?;
+        Ok(report)
     }
 
     // ------------------------------------------------------------------------
@@ -2751,91 +2735,84 @@ struct ParsedJsonlFile {
     truncated_torn_lines: usize,
 }
 
-fn parse_jsonl_source(backend: &StorageBackend, source: &JsonlSource) -> Result<ParsedJsonlFile> {
-    let mut records = Vec::new();
-    let mut truncated_torn_lines = 0usize;
+fn parse_jsonl_source(tx: &Transaction<'_>, source: &JsonlSource) -> Result<ParsedJsonlFile> {
+    use std::io::Write;
 
-    match source {
-        JsonlSource::File(path) => {
-            let raw_bytes = fs::read(path)?;
-            let mut offset = 0usize;
-            let mut valid_end = 0usize;
-            let total = raw_bytes.len();
-            while offset < total {
-                let next_nl = raw_bytes[offset..].iter().position(|&b| b == b'\n');
-                let (line_bytes, next_offset) = match next_nl {
-                    Some(rel) => (&raw_bytes[offset..offset + rel], offset + rel + 1),
-                    None => (&raw_bytes[offset..], total),
-                };
-                let trimmed = trim_ascii_whitespace(line_bytes);
-                if trimmed.is_empty() {
-                    valid_end = next_offset;
-                    offset = next_offset;
-                    continue;
-                }
-                match serde_json::from_slice::<JsonlRecord>(trimmed) {
-                    Ok(rec) => {
-                        records.push(rec);
-                        valid_end = next_offset;
-                        offset = next_offset;
-                    }
-                    Err(err) => {
-                        let remaining_is_blank = raw_bytes[next_offset..]
-                            .iter()
-                            .all(|b| b.is_ascii_whitespace());
-                        if remaining_is_blank {
-                            backend.truncate_file(
-                                path,
-                                u64::try_from(valid_end).map_err(|_| {
-                                    TelostateError::InvalidArgument("JSONL offset overflow".into())
-                                })?,
-                            )?;
-                            truncated_torn_lines += 1;
-                            break;
-                        }
-                        return Err(TelostateError::InvalidArgument(format!(
-                            "corrupt jsonl record in {}: {err}",
-                            source.label()
-                        )));
-                    }
-                }
-            }
-        }
-        JsonlSource::Memory { lines, .. } => {
-            for (idx, line) in lines.iter().enumerate() {
-                let trimmed = line.trim();
-                if trimmed.is_empty() {
-                    continue;
-                }
-                match serde_json::from_str::<JsonlRecord>(trimmed) {
-                    Ok(rec) => records.push(rec),
-                    Err(err) => {
-                        if idx + 1 == lines.len() {
-                            truncated_torn_lines += 1;
-                            break;
-                        }
-                        return Err(TelostateError::InvalidArgument(format!(
-                            "corrupt in-memory jsonl record in {}: {err}",
-                            source.label()
-                        )));
-                    }
-                }
-            }
-        }
-    }
-
-    if records.is_empty() {
-        return Ok(ParsedJsonlFile {
-            state: None,
-            truncated_torn_lines,
-        });
-    }
-
+    let raw = match source {
+        JsonlSource::File(path) => fs::read(path)?,
+        JsonlSource::Memory { bytes, .. } => bytes.clone(),
+    };
+    let mut head = LogHead::default();
+    let mut checkpoint = None;
     let mut dialogue: Option<Dialogue> = None;
     let mut entries: BTreeMap<String, Entry> = BTreeMap::new();
     let mut patches_applied = 0usize;
-
-    for rec in records {
+    let mut truncated_torn_lines = 0;
+    let mut end = 0;
+    for line in raw.split_inclusive(|b| *b == b'\n') {
+        let trimmed = line.trim_ascii();
+        if trimmed.is_empty() {
+            end += line.len();
+            continue;
+        }
+        let rec = match serde_json::from_slice::<JsonlRecord>(trimmed) {
+            Ok(rec) => rec,
+            Err(e)
+                if (e.is_eof() || e.is_syntax())
+                    && raw
+                        .get(end + line.len()..)
+                        .is_some_and(|rest| rest.trim_ascii().is_empty()) =>
+            {
+                truncated_torn_lines = 1;
+                break;
+            }
+            Err(err) => {
+                return Err(TelostateError::InvalidArgument(format!(
+                    "corrupt jsonl record in {}: {err}",
+                    source.label()
+                )));
+            }
+        };
+        end += line.len();
+        let (id, revision) = match &rec {
+            JsonlRecord::Dialogue { dialogue } => (&dialogue.dialogue_id, dialogue.revision),
+            JsonlRecord::Append {
+                entry,
+                dialogue_revision,
+                ..
+            } => (&entry.dialogue_id, *dialogue_revision),
+            JsonlRecord::Patch {
+                dialogue_id,
+                dialogue_revision,
+                ..
+            } => (dialogue_id, *dialogue_revision),
+        };
+        if head.revision == 0 {
+            let name = crate::store::safe_dialogue_filename(id);
+            let matches_name = match source {
+                JsonlSource::File(path) => path.file_name().is_some_and(|n| n == name.as_str()),
+                JsonlSource::Memory { name: key, .. } => *key == name,
+            };
+            if !matches_name || !matches!(rec, JsonlRecord::Dialogue { .. }) {
+                return Err(inconsistent_log(id));
+            }
+            checkpoint = LogHead::read(tx, id)?;
+            if checkpoint.as_ref().is_some_and(|h| h.revision == 0) {
+                return Ok(ParsedJsonlFile {
+                    state: None,
+                    truncated_torn_lines: 0,
+                });
+            }
+        }
+        head.advance(trimmed);
+        if revision != head.revision
+            || dialogue.as_ref().is_some_and(|d| d.dialogue_id != *id)
+            || checkpoint
+                .as_ref()
+                .is_some_and(|h| h.revision == revision && h.digest != head.digest)
+        {
+            return Err(inconsistent_log(id));
+        }
         match rec {
             JsonlRecord::Dialogue { dialogue: d } => {
                 dialogue = Some(d);
@@ -2846,26 +2823,26 @@ fn parse_jsonl_source(backend: &StorageBackend, source: &JsonlSource) -> Result<
                 dialogue_revision,
                 advance_active_leaf,
             } => {
-                let dlg = dialogue.get_or_insert_with(|| Dialogue {
-                    dialogue_id: entry.dialogue_id.clone(),
-                    title: String::new(),
-                    status: DialogueStatus::Active,
-                    active_leaf_id: None,
-                    telos_id: None,
-                    revision: 0,
-                    created_at_ms: entry.created_at_ms,
-                    updated_at_ms: entry.created_at_ms,
-                    meta: default_empty_object(),
-                });
+                let dlg = dialogue
+                    .as_mut()
+                    .ok_or_else(|| inconsistent_log(&entry.dialogue_id))?;
+                if entry.seq
+                    != u64::try_from(entries.len())
+                        .map_err(|_| inconsistent_log(&dlg.dialogue_id))?
+                        + 1
+                    || entries.contains_key(&entry.entry_id)
+                {
+                    return Err(inconsistent_log(&dlg.dialogue_id));
+                }
                 if advance_active_leaf {
                     dlg.active_leaf_id = Some(entry.entry_id.clone());
                 }
-                dlg.revision = dlg.revision.max(dialogue_revision).max(1);
-                dlg.updated_at_ms = dlg.updated_at_ms.max(dialogue_updated_at_ms);
+                dlg.revision = dialogue_revision;
+                dlg.updated_at_ms = dialogue_updated_at_ms;
                 entries.insert(entry.entry_id.clone(), entry);
             }
             JsonlRecord::Patch {
-                dialogue_id: _,
+                dialogue_id,
                 entry_id,
                 finalized,
                 search_text,
@@ -2892,15 +2869,48 @@ fn parse_jsonl_source(backend: &StorageBackend, source: &JsonlSource) -> Result<
                         entry.workspace_commit = wc;
                     }
                     patches_applied += 1;
+                } else {
+                    return Err(inconsistent_log(&dialogue_id));
                 }
-                if let Some(ref mut dlg) = dialogue {
-                    dlg.revision = dlg.revision.max(dialogue_revision);
-                    dlg.updated_at_ms = dlg.updated_at_ms.max(updated_at_ms);
-                }
+                let dlg = dialogue
+                    .as_mut()
+                    .ok_or_else(|| inconsistent_log(&dialogue_id))?;
+                dlg.revision = dialogue_revision;
+                dlg.updated_at_ms = updated_at_ms;
             }
         }
     }
 
+    if let JsonlSource::File(path) = source {
+        if truncated_torn_lines > 0 {
+            let file = fs::OpenOptions::new().write(true).open(path)?;
+            file.set_len(u64::try_from(end).map_err(|_| inconsistent_log(&source.label()))?)?;
+            file.sync_data()?;
+        } else if !raw.is_empty() && !raw.ends_with(b"\n") {
+            let mut file = fs::OpenOptions::new().append(true).open(path)?;
+            file.write_all(b"\n")?;
+            file.sync_data()?;
+            end += 1;
+        }
+    }
+    if let Some(dlg) = &dialogue {
+        if checkpoint
+            .as_ref()
+            .is_some_and(|h| h.revision > head.revision)
+        {
+            return Ok(ParsedJsonlFile {
+                state: None,
+                truncated_torn_lines,
+            });
+        }
+        head.byte_len = u64::try_from(end).map_err(|_| inconsistent_log(&dlg.dialogue_id))?;
+        if checkpoint
+            .as_ref()
+            .is_none_or(|h| h.revision != head.revision || h.byte_len != head.byte_len)
+        {
+            head.save(tx, &dlg.dialogue_id)?;
+        }
+    }
     Ok(ParsedJsonlFile {
         state: dialogue.map(|d| ReplayedDialogueState {
             dialogue: d,
@@ -2909,24 +2919,6 @@ fn parse_jsonl_source(backend: &StorageBackend, source: &JsonlSource) -> Result<
         }),
         truncated_torn_lines,
     })
-}
-
-fn trim_ascii_whitespace(mut slice: &[u8]) -> &[u8] {
-    while let Some((&first, rest)) = slice.split_first() {
-        if first.is_ascii_whitespace() {
-            slice = rest;
-        } else {
-            break;
-        }
-    }
-    while let Some((&last, rest)) = slice.split_last() {
-        if last.is_ascii_whitespace() {
-            slice = rest;
-        } else {
-            break;
-        }
-    }
-    slice
 }
 
 type SubmissionRaw = (

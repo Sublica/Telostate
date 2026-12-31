@@ -1,5 +1,6 @@
 pub mod custodian;
 pub mod dialogue;
+mod journal;
 pub mod model;
 pub mod protocol;
 pub mod schema;

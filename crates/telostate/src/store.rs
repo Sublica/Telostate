@@ -4,7 +4,7 @@ use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
 use std::collections::BTreeMap;
-use std::fs::{self, OpenOptions};
+use std::fs;
 use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -144,6 +144,26 @@ CREATE TABLE IF NOT EXISTS telostate_document_deltas (
     FOREIGN KEY (dialogue_id, doc_id) REFERENCES telostate_documents(dialogue_id, doc_id) ON DELETE CASCADE
 );
 
+CREATE TABLE IF NOT EXISTS telostate_schema_head (
+    singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+    revision INTEGER NOT NULL CHECK (revision >= 0),
+    digest TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS telostate_log_heads (
+    dialogue_id TEXT PRIMARY KEY,
+    revision INTEGER NOT NULL CHECK (revision >= 0),
+    byte_len INTEGER NOT NULL,
+    digest BLOB NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS telostate_pending_log (
+    singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+    dialogue_id TEXT NOT NULL,
+    start_offset INTEGER NOT NULL,
+    append_bytes BLOB
+);
+
 CREATE TABLE IF NOT EXISTS telostate_schemas (
     schema_id TEXT PRIMARY KEY,
     target_kind TEXT NOT NULL,
@@ -181,13 +201,85 @@ pub(crate) enum StorageBackend {
     },
     Memory {
         blobs: RefCell<BTreeMap<String, Vec<u8>>>,
-        jsonl_logs: RefCell<BTreeMap<String, Vec<String>>>,
+        jsonl_logs: RefCell<BTreeMap<String, Vec<u8>>>,
     },
 }
 
 pub struct Store {
     pub(crate) conn: Connection,
     pub(crate) backend: StorageBackend,
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("SQLite committed but file synchronization failed; reconcile before retrying: {0}")]
+struct PendingSync(#[source] TelostateError);
+
+pub(crate) fn pending_sync(error: TelostateError) -> TelostateError {
+    std::io::Error::other(PendingSync(error)).into()
+}
+
+const DEFAULT_DATABASE: &str = "telostate.sqlite3";
+const OWNER: &str = ".telostate-owner";
+
+// Publish a complete basename without replacing a concurrent first opener's claim.
+// A relative identity survives moving the whole root and losing the SQLite file.
+fn bind_root(root: &Path, db: &Path) -> Result<()> {
+    let name = db
+        .file_name()
+        .ok_or_else(|| TelostateError::InvalidArgument("expected a database filename".into()))?;
+    if name == OWNER
+        || name == "schemas.json"
+        || db.is_symlink()
+        || (db.try_exists()? && !db.is_file())
+    {
+        return Err(TelostateError::InvalidArgument(
+            "expected a regular database file".into(),
+        ));
+    }
+    let marker = root.join(OWNER);
+    let conflict = || {
+        TelostateError::InvalidArgument(
+            "data root belongs to another database or has ambiguous ownership; use a separate root"
+                .into(),
+        )
+    };
+    if !marker.try_exists()? {
+        for entry in fs::read_dir(root)? {
+            let path = entry?.path();
+            if path != db
+                && path
+                    .extension()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|ext| {
+                        matches!(
+                            ext.to_ascii_lowercase().as_str(),
+                            "db" | "sqlite" | "sqlite3"
+                        )
+                    })
+                && path.is_file()
+            {
+                return Err(conflict());
+            }
+        }
+        stage_file(
+            root,
+            |file| Ok(file.write_all(name.as_encoded_bytes())?),
+            |tmp, ()| {
+                match fs::hard_link(tmp, &marker) {
+                    Ok(()) => (),
+                    Err(e) if e.kind() == ErrorKind::AlreadyExists => (),
+                    Err(e) => return Err(e.into()),
+                }
+                Ok(fs::remove_file(tmp)?)
+            },
+        )?;
+        #[cfg(unix)]
+        fs::File::open(root)?.sync_all()?;
+    }
+    if fs::read(marker)? != name.as_encoded_bytes() {
+        return Err(conflict());
+    }
+    Ok(())
 }
 
 impl Store {
@@ -197,11 +289,16 @@ impl Store {
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."));
-        if !parent.exists() {
-            fs::create_dir_all(parent)?;
-        }
+        fs::create_dir_all(parent)?;
+        let blob_dir = parent.join("blobs");
+        let parent = parent.canonicalize()?;
+        let name = db_path.file_name().ok_or_else(|| {
+            TelostateError::InvalidArgument("expected a database filename".into())
+        })?;
+        let db_path = parent.join(name);
+        bind_root(&parent, &db_path)?;
         let entries_dir = parent.join("entries");
-        let blob_pool = BlobPool::open(parent.join("blobs"))?;
+        let blob_pool = BlobPool::open(blob_dir)?;
         ensure_private_dir(&entries_dir)?;
 
         let conn = Connection::open(db_path)?;
@@ -220,7 +317,7 @@ impl Store {
     pub fn open_root(root_dir: impl AsRef<Path>) -> Result<Self> {
         let root = root_dir.as_ref();
         ensure_private_dir(root)?;
-        Self::open(root.join("telostate.sqlite3"))
+        Self::open(root.join(DEFAULT_DATABASE))
     }
 
     pub fn blob_pool(&self) -> Option<&BlobPool> {
@@ -263,14 +360,20 @@ impl Store {
         )
     }
 
-    fn init(conn: Connection, backend: StorageBackend) -> Result<Self> {
+    fn init(mut conn: Connection, backend: StorageBackend) -> Result<Self> {
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "synchronous", "FULL")?;
         conn.pragma_update(None, "fullfsync", "ON")?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
         conn.pragma_update(None, "trusted_schema", "OFF")?;
         conn.busy_timeout(std::time::Duration::from_millis(8000))?;
-        conn.execute_batch(SCHEMA_SQL)?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let cold: bool = tx.query_row(
+            "SELECT NOT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name LIKE 'telostate_%')",
+            [], |row| row.get(0))?;
+        tx.execute_batch(SCHEMA_SQL)?;
+        crate::schema::initialize_registry(&tx, &backend, cold)?;
+        tx.commit()?;
         Ok(Self { conn, backend })
     }
 
@@ -293,9 +396,29 @@ impl Store {
         let tx = self
             .conn
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        self.backend.flush_pending_log(&tx)?;
         let out = f(&tx, &self.backend)?;
+        let pending: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM telostate_pending_log)",
+            [],
+            |row| row.get(0),
+        )?;
         tx.commit()?;
+        if pending {
+            // Another writer may have drained our operation already. Always read
+            // the current operation under the new lock, never a captured path.
+            self.flush_committed_log().map_err(pending_sync)?;
+        }
         Ok(out)
+    }
+
+    fn flush_committed_log(&mut self) -> Result<()> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        self.backend.flush_pending_log(&tx)?;
+        tx.commit()?;
+        Ok(())
     }
 
     pub fn get_triad(&self, telos_id: &str) -> Result<TriadRecord> {
@@ -453,7 +576,7 @@ fn stage_file<T>(
     result
 }
 
-fn remove_if_present(path: &Path) -> Result<()> {
+pub(crate) fn remove_if_present(path: &Path) -> Result<()> {
     match fs::remove_file(path) {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
@@ -462,18 +585,20 @@ fn remove_if_present(path: &Path) -> Result<()> {
 }
 
 impl StorageBackend {
-    pub(crate) fn mirror_schemas(&self, specs: &[crate::SchemaSpec]) -> Result<()> {
+    pub(crate) fn mirror_schemas(&self, bytes: &[u8]) -> Result<()> {
         let Self::Disk { schemas_path, .. } = self else {
             return Ok(());
         };
-        if specs.is_empty() {
-            return remove_if_present(schemas_path);
-        }
         let dir = schemas_path.parent().unwrap_or_else(|| Path::new("."));
         stage_file(
             dir,
-            |file| Ok(serde_json::to_writer(file, specs)?),
-            |tmp, ()| Ok(fs::rename(tmp, schemas_path)?),
+            |file| Ok(file.write_all(bytes)?),
+            |tmp, ()| {
+                fs::rename(tmp, schemas_path)?;
+                #[cfg(unix)]
+                fs::File::open(dir)?.sync_all()?;
+                Ok(())
+            },
         )
     }
 
@@ -505,46 +630,6 @@ impl StorageBackend {
         }
     }
 
-    pub(crate) fn append_jsonl_lines(&self, dialogue_id: &str, lines: &[String]) -> Result<()> {
-        if lines.is_empty() {
-            return Ok(());
-        }
-        let filename = safe_dialogue_filename(dialogue_id);
-        match self {
-            StorageBackend::Disk { entries_dir, .. } => {
-                let path = entries_dir.join(filename);
-                let mut file = OpenOptions::new().create(true).append(true).open(&path)?;
-                for line in lines {
-                    file.write_all(line.as_bytes())?;
-                    file.write_all(b"\n")?;
-                }
-                file.flush()?;
-                file.sync_data()?;
-                Ok(())
-            }
-            StorageBackend::Memory { jsonl_logs, .. } => {
-                let mut logs = jsonl_logs.borrow_mut();
-                let entry = logs.entry(filename).or_default();
-                entry.extend(lines.iter().cloned());
-                Ok(())
-            }
-        }
-    }
-
-    pub(crate) fn remove_jsonl_file(&self, dialogue_id: &str) -> Result<()> {
-        let filename = safe_dialogue_filename(dialogue_id);
-        match self {
-            StorageBackend::Disk { entries_dir, .. } => {
-                let path = entries_dir.join(filename);
-                remove_if_present(&path)
-            }
-            StorageBackend::Memory { jsonl_logs, .. } => {
-                jsonl_logs.borrow_mut().remove(&filename);
-                Ok(())
-            }
-        }
-    }
-
     pub(crate) fn list_jsonl_sources(&self) -> Result<Vec<JsonlSource>> {
         match self {
             StorageBackend::Disk { entries_dir, .. } => {
@@ -569,24 +654,17 @@ impl StorageBackend {
                     .iter()
                     .map(|(name, lines)| JsonlSource::Memory {
                         name: name.clone(),
-                        lines: lines.clone(),
+                        bytes: lines.clone(),
                     })
                     .collect())
             }
         }
     }
-
-    pub(crate) fn truncate_file(&self, path: &Path, len: u64) -> Result<()> {
-        let file = OpenOptions::new().write(true).open(path)?;
-        file.set_len(len)?;
-        file.sync_data()?;
-        Ok(())
-    }
 }
 
 pub(crate) enum JsonlSource {
     File(PathBuf),
-    Memory { name: String, lines: Vec<String> },
+    Memory { name: String, bytes: Vec<u8> },
 }
 
 impl JsonlSource {

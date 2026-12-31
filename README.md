@@ -22,7 +22,7 @@ A host-agnostic Rust state engine and Go SDK that persists both goal-closure sta
 
 ### 3. Runtime schemas and indexed lookups
 
-In 0.3.0, a host can register a `SchemaSpec` for an entry kind or document namespace. Other kinds and namespaces accept arbitrary JSON. Registration indexes existing records. New writes validate the complete payload or merged snapshot before persistence.
+A host can register a `SchemaSpec` for an entry kind or document namespace. Other kinds and namespaces accept arbitrary JSON. Registration indexes existing records. New writes validate the complete payload or merged snapshot before persistence.
 
 For example, send these lines to `telostate serve --root <dir>`. The final request returns the matching document and its snapshot.
 
@@ -45,6 +45,8 @@ cargo run --locked --bin telostate -- serve --root /tmp/telostate-root
 ```
 
 The `serve` subcommand accepts either `--root <dir>` (opening `<dir>/telostate.sqlite3`, `<dir>/entries/`, and `<dir>/blobs/`) or `--db <sqlite-path>` and speaks the `telostate.runtime.v1` NDJSON protocol on stdin/stdout. Use `--help` for one-shot triad subcommands (`create`, `patch`, `evidence`, `close`, `rewind`, `advance-epoch`, `anchor`).
+
+Use a separate root for each database. As of 0.3.1, opening a root binds it to one database filename in `.telostate-owner`, including when using `--db`. Keep this file with the root when moving or backing up the store. SQLite tracks pending JSONL writes and deletions, and `schemas.json` mirrors the committed schema revision and digest.
 
 ## Documentation
 
